@@ -292,6 +292,19 @@ void Manager::StartSupervised(const Manifest& manifest) {
           manifest.name.c_str());
         return;
       }
+
+      // A plugin may be started on demand by D-Bus (for example when the dock
+      // frontend asks for its entries). That instance is legitimate and belongs
+      // to the current session; killing it here would race with D-Bus
+      // activation and produce an endless kill/activate loop.
+      std::optional<guint32> owner = GetNameOwnerPid(bus);
+      if (owner.has_value() && ProcessMatchesManifest(*owner, manifest) &&
+          NameOwnerInCurrentSession(bus)) {
+        g_message("(Daemon MGR) Plugin: %s is running in the current session; "
+          "leaving it under D-Bus activation.", manifest.name.c_str());
+        return;
+      }
+
       if (!EnsureNonResidentNamesFree(manifest)) {
         g_debug("(Daemon MGR) Plugin: Waiting for stale non-resident plugin "
           "%s to release its bus.", manifest.name.c_str());
@@ -384,6 +397,27 @@ std::optional<guint32> Manager::GetNameOwnerPid(
   g_variant_get(reply, "(u)", &pid);
   g_variant_unref(reply);
   return pid != 0 ? std::optional<guint32>(pid) : std::nullopt;
+}
+
+bool Manager::NameOwnerInCurrentSession(const std::string& bus_name) const {
+  std::optional<guint32> pid = GetNameOwnerPid(bus_name);
+  if (!pid.has_value()) {
+    return false;
+  }
+  // The manager is a per-user session service; without a tracked graphical
+  // session there is no older session to distinguish from, so keep the owner.
+  if (active_session_id_.empty()) {
+    return true;
+  }
+  std::map<std::string, std::string> environment =
+    ReadProcessEnvironment(*pid);
+  auto it = environment.find("XDG_SESSION_ID");
+  if (it != environment.end() && !it->second.empty()) {
+    return it->second == active_session_id_;
+  }
+  // The process does not carry a session id (typical for D-Bus activated
+  // services): it cannot be proven stale, so do not kill it.
+  return true;
 }
 
 bool Manager::ProcessMatchesManifest(guint32 pid,

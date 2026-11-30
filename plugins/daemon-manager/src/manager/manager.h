@@ -80,6 +80,7 @@ class Manager {
   bool EnsureNonResidentNamesFree(const Manifest& manifest);
   std::optional<guint32> GetNameOwnerPid(const std::string& bus_name) const;
   bool ProcessMatchesManifest(guint32 pid, const Manifest& manifest) const;
+  bool NameOwnerInCurrentSession(const std::string& bus_name) const;
 
   bool InitSessionTracking();
   void CleanupSessionTracking();

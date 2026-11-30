@@ -1,3 +1,11 @@
+gxde-daemon (1.3.21) UNRELEASED; urgency=medium
+
+  [ shenmo ]
+  * 修复 daemon-manager 把当前会话内由 D-Bus 按需启动的合法插件误判为
+    旧会话残留并反复 SIGTERM 的问题；该问题会让 dock 图标状态周期性闪烁
+
+ -- shenmo <shenmo@spark-app.store>  Tue, 01 Dec 2026 00:20:00 +0800
+
 gxde-daemon (1.3.20) UNRELEASED; urgency=medium
 
   [ shenmo ]
