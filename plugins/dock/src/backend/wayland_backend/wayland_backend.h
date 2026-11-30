@@ -91,6 +91,7 @@ class WaylandBackend : public WindowBackend {
 
   void HandleGlobal(wl_registry* registry, uint32_t name, const char* interface,
                     uint32_t version);
+  void HandleGlobalRemove(uint32_t name);
   void HandleNewToplevel(kywc_toplevel_v1* handle, const char* uuid);
   void HandleToplevelDone(Toplevel* toplevel);
   void HandleToplevelClosed(Toplevel* toplevel);
@@ -115,6 +116,7 @@ class WaylandBackend : public WindowBackend {
   GIOChannel* io_channel_ = nullptr;
   guint io_watch_ = 0;
   uint32_t next_id_ = 1;
+  uint32_t toplevel_manager_name_ = 0;
   uint32_t active_id_ = 0;
   std::map<uint32_t, std::unique_ptr<Toplevel>> tracked_;
 };

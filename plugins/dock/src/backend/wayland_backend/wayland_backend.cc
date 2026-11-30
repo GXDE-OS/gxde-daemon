@@ -185,8 +185,10 @@ void RegistryGlobal(void* data, wl_registry* registry, uint32_t name,
                                                    version);
 }
 
-void RegistryGlobalRemove(void* /*data*/, wl_registry* /*registry*/,
-                          uint32_t /*name*/) {}
+void RegistryGlobalRemove(void* data, wl_registry* /*registry*/,
+                          uint32_t name) {
+  static_cast<WaylandBackend*>(data)->HandleGlobalRemove(name);
+}
 
 const wl_registry_listener kRegistryListener = {
     .global = RegistryGlobal,
@@ -261,6 +263,7 @@ void WaylandBackend::HandleGlobal(wl_registry* registry, uint32_t name,
                                   const char* interface, uint32_t version) {
   if (toplevel_manager_ == nullptr &&
       std::strcmp(interface, kywc_toplevel_manager_v1_interface.name) == 0) {
+    toplevel_manager_name_ = name;
     toplevel_manager_ = static_cast<kywc_toplevel_manager_v1*>(wl_registry_bind(
         registry, name, &kywc_toplevel_manager_v1_interface,
         std::min(version, kToplevelManagerVersion)));
@@ -279,8 +282,11 @@ gboolean WaylandBackend::OnFdReadable(GIOChannel* /*source*/,
                                       GIOCondition condition, gpointer data) {
   auto* self = static_cast<WaylandBackend*>(data);
   if ((condition & (G_IO_HUP | G_IO_ERR)) != 0) {
-    g_warning("(Dock) Wayland: Connection lost");
+    g_warning("(Dock) Wayland: Connection lost; restarting dock daemon");
     self->io_watch_ = 0;
+    // The daemon manager supervises this process and will restart it. A fresh
+    // backend then takes a complete toplevel snapshot from the compositor.
+    kill(getpid(), SIGTERM);
     return G_SOURCE_REMOVE;
   }
   
@@ -332,6 +338,15 @@ BackendWindow WaylandBackend::ToBackendWindow(const Toplevel& t) const {
 Toplevel* WaylandBackend::Lookup(uint32_t id) const {
   auto it = tracked_.find(id);
   return it == tracked_.end() ? nullptr : it->second.get();
+}
+
+void WaylandBackend::HandleGlobalRemove(uint32_t name) {
+  if (name != toplevel_manager_name_) {
+    return;
+  }
+  g_warning(
+      "(Dock) Wayland: Toplevel manager global removed; restarting dock daemon");
+  kill(getpid(), SIGTERM);
 }
 
 void WaylandBackend::HandleNewToplevel(kywc_toplevel_v1* handle,
@@ -406,9 +421,16 @@ void WaylandBackend::HandleToplevelClosed(Toplevel* toplevel) {
 }
 
 void WaylandBackend::HandleManagerFinished() {
-  g_warning("(Dock) Wayland: Compositor finished the toplevel manager");
-  kywc_toplevel_manager_v1_destroy(toplevel_manager_);
-  toplevel_manager_ = nullptr;
+  g_warning(
+      "(Dock) Wayland: Compositor finished the toplevel manager; "
+      "restarting dock daemon");
+  if (toplevel_manager_ != nullptr) {
+    kywc_toplevel_manager_v1_destroy(toplevel_manager_);
+    toplevel_manager_ = nullptr;
+  }
+  // There is no supported way to recover this manager object in-place. Let
+  // the supervisor restart us so Init() obtains a fresh registry snapshot.
+  kill(getpid(), SIGTERM);
 }
 
 std::vector<BackendWindow> WaylandBackend::ListWindows() {
