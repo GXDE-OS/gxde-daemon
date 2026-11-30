@@ -22,6 +22,7 @@
 #include <signal.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cctype>
 #include <cstdlib>
@@ -198,6 +199,14 @@ bool Manager::Start(GDBusConnection* connection) {
     g_clear_error(&error);
     return false;
   }
+
+  // A plugin may be started on demand by D-Bus instead of by us. In that case
+  // it is not our child, so the child watch cannot see it exit. Watch the bus
+  // names we supervise and bring the plugin back if its owner disappears.
+  name_owner_subscription_ = g_dbus_connection_signal_subscribe(connection_,
+    "org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged",
+    "/org/freedesktop/DBus", nullptr, G_DBUS_SIGNAL_FLAGS_NONE,
+    &Manager::OnNameOwnerChanged, this, nullptr);
 
   session_tracking_ = InitSessionTracking();
   if (session_tracking_) {
@@ -475,6 +484,67 @@ bool Manager::EnsureNonResidentNamesFree(const Manifest& manifest) {
 gboolean Manager::OnStaleCleanupRetry(gpointer user_data) {
   auto* self = static_cast<Manager*>(user_data);
   self->stale_cleanup_retry_source_ = 0;
+  self->StartConfiguredPlugins();
+  return G_SOURCE_REMOVE;
+}
+
+void Manager::OnNameOwnerChanged(GDBusConnection* /*connection*/,
+    const gchar* /*sender_name*/, const gchar* /*object_path*/,
+    const gchar* /*interface_name*/, const gchar* /*signal_name*/,
+    GVariant* parameters, gpointer user_data) {
+  auto* self = static_cast<Manager*>(user_data);
+  if (self->stopping_) {
+    return;
+  }
+
+  const gchar* name = nullptr;
+  const gchar* old_owner = nullptr;
+  const gchar* new_owner = nullptr;
+  g_variant_get(parameters, "(&s&s&s)", &name, &old_owner, &new_owner);
+  if (name == nullptr || old_owner == nullptr || new_owner == nullptr ||
+      old_owner[0] == '\0' || new_owner[0] != '\0') {
+    return;
+  }
+
+  for (const auto& [plugin_name, manifest] : self->plugins_) {
+    if (!manifest.NeedsSupervision() || !manifest.restart) {
+      continue;
+    }
+    if (std::find(manifest.bus_names.begin(), manifest.bus_names.end(), name) ==
+        manifest.bus_names.end()) {
+      continue;
+    }
+    if (self->stopping_plugins_.count(plugin_name) != 0) {
+      return;
+    }
+
+    // A supervised child is still tracked: its child watch handles the
+    // restart with the usual backoff. Only step in when we never owned it.
+    auto sup_it = self->supervised_.find(plugin_name);
+    if (sup_it != self->supervised_.end() &&
+        (sup_it->second.pid != 0 || sup_it->second.restart_source != 0)) {
+      return;
+    }
+
+    const bool session_active = !self->session_tracking_ ||
+      !self->active_session_id_.empty();
+    if (!manifest.resident && !session_active) {
+      return;
+    }
+
+    g_message("(Daemon MGR) Plugin: %s lost bus name %s; restarting.",
+      plugin_name.c_str(), name);
+    if (self->name_restart_source_ == 0) {
+      self->name_restart_source_ =
+        g_timeout_add(500, &Manager::OnNameRestartTimeout, self);
+    }
+    return;
+  }
+}
+
+gboolean Manager::OnNameRestartTimeout(gpointer user_data) {
+  auto* self = static_cast<Manager*>(user_data);
+  self->name_restart_source_ = 0;
   self->StartConfiguredPlugins();
   return G_SOURCE_REMOVE;
 }
@@ -884,6 +954,16 @@ gboolean Manager::OnPluginStopTimeout(gpointer user_data) {
 }
 
 void Manager::Stop() {
+  stopping_ = true;
+  if (name_restart_source_ != 0) {
+    g_source_remove(name_restart_source_);
+    name_restart_source_ = 0;
+  }
+  if (name_owner_subscription_ != 0 && connection_ != nullptr) {
+    g_dbus_connection_signal_unsubscribe(connection_,
+      name_owner_subscription_);
+    name_owner_subscription_ = 0;
+  }
   if (plugin_stop_timeout_source_ != 0) {
     g_source_remove(plugin_stop_timeout_source_);
     plugin_stop_timeout_source_ = 0;

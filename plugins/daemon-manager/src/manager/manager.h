@@ -93,6 +93,11 @@ class Manager {
   static gboolean OnSessionReconcile(gpointer user_data);
   static gboolean OnPluginStopTimeout(gpointer user_data);
   static gboolean OnStaleCleanupRetry(gpointer user_data);
+  static void OnNameOwnerChanged(GDBusConnection* connection,
+    const gchar* sender_name, const gchar* object_path,
+    const gchar* interface_name, const gchar* signal_name,
+    GVariant* parameters, gpointer user_data);
+  static gboolean OnNameRestartTimeout(gpointer user_data);
 
   static void OnChildExit(GPid pid, gint status, gpointer user_data);
   static gboolean OnRestartTimeout(gpointer user_data);
@@ -114,6 +119,9 @@ class Manager {
   std::map<std::string, StaleCleanup> stale_cleanups_;
   guint plugin_stop_timeout_source_ = 0;
   guint stale_cleanup_retry_source_ = 0;
+  guint name_owner_subscription_ = 0;
+  guint name_restart_source_ = 0;
+  bool stopping_ = false;
 
   GDBusConnection* system_connection_ = nullptr;
   guint session_properties_subscription_ = 0;
