@@ -1,3 +1,14 @@
+gxde-daemon (1.3.22) UNRELEASED; urgency=medium
+
+  [ shenmo ]
+  * corneredge 服务按 QSettings/INI 规则解码热区配置。此前直接读取原始行，
+    带引号的命令（如「快速黑屏」的 sh -c "..."）会连同转义反斜杠一起返回，
+    与热区设置窗口里的命令字符串对不上，导致已设置的动作不高亮、看起来像
+    没有保存成功
+  * 写入热区配置时等待 gxde-requ-setter 完成，保证紧随其后的读取能读到新值
+
+ -- shenmo <shenmo@spark-app.store>  Sun, 06 Dec 2026 19:07:00 +0800
+
 gxde-daemon (1.3.21) UNRELEASED; urgency=medium
 
   [ shenmo ]
