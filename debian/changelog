@@ -1,4 +1,4 @@
-gxde-daemon (1.3.22) UNRELEASED; urgency=medium
+gxde-daemon (1.3.23) UNRELEASED; urgency=medium
 
   [ shenmo ]
   * corneredge 服务按 QSettings/INI 规则解码热区配置。此前直接读取原始行，
@@ -7,7 +7,10 @@ gxde-daemon (1.3.22) UNRELEASED; urgency=medium
     没有保存成功
   * 写入热区配置时等待 gxde-requ-setter 完成，保证紧随其后的读取能读到新值
 
- -- shenmo <shenmo@spark-app.store>  Sun, 06 Dec 2026 19:07:00 +0800
+  [ gfdgd_xi ]
+  * perf: 优化识别摄像头占用情况算法，避免使用反复扫描进程的方式识别摄像头占用
+
+ -- gfdgd_xi <3025613752@qq.com>  Mon, 14 Dec 2026 15:34:03 +0800
 
 gxde-daemon (1.3.21) UNRELEASED; urgency=medium
 
