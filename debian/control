@@ -24,8 +24,9 @@ Architecture: any
 Depends:
  ${shlibs:Depends},
  ${misc:Depends},
- ${python3:Depends}
+ ${python3:Depends},
  python3-pydbus,
+ python3-gi,
  gxde-wm-shim | dde-kwin | gxde-kwin | gxde-wlcom,
  gxde-k9(>=1.4.0),
  policykit-1 | pkexec | polkit-1 | polkit,

@@ -1,0 +1,4071 @@
+#!/usr/bin/python3
+# Copyright (C) 2026 shenmo <shenmo@spark-app.store>
+#
+# This program is free software: you can redistribute it and/or modify it under
+# the terms of the GNU General Public License as published by the Free Software
+# Foundation, either version 3 of the License, or (at your option) any later
+# version.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+# FOR A PARTICULAR PURPOSE. See the GNU General Public License for more
+# details.
+#
+# You should have received a copy of the GNU General Public License along with
+# this program. If not, see <https://www.gnu.org/licenses/>.
+"""GXDE wallpaper slideshow scheduler plugin.
+
+This executable is launched and supervised by gxde-daemon-manager.  It does
+not own a D-Bus name.  Instead it reads the user's slideshow configuration
+written by gxde-wallpaper-chooser and switches wallpapers through the desktop
+panel (``com.deepin.dde.desktop``), preferring the non-persistent
+"transient" methods so slideshow playback does not copy every image/video
+into ``custom-wallpapers``:
+
+  * static images: ``SetDynamicWallpaperTransient("")`` (or
+    ``SetDynamicWallpaper("")``) to stop a video, then
+    ``SetWallpaperTransient(path)``;
+  * videos: ``SetDynamicWallpaperTransient(path)``.
+
+Fallback chain when the transient method is missing or fails:
+
+  * static images: deepin-daemon
+    ``com.deepin.daemon.Appearance.Set("background", uri)`` (its Prepare step
+    is capped at 10 files), then writing the GSettings key
+    ``com.deepin.dde.appearance`` ``background-uris[0]`` directly (preserving
+    other workspaces).  The copying panel method ``SetWallpaper`` is
+    intentionally not used as fallback.
+  * videos: the legacy desktop panel ``SetDynamicWallpaper(path)`` (older
+    panels copy the video into custom-wallpapers; a warning is logged).
+
+Configuration contract (paths follow XDG_CONFIG_HOME, default ~/.config):
+
+  $XDG_CONFIG_HOME/GXDE/gxde-wallpaper-chooser/slideshow.json
+      {"version": 1, "source": "all|system|custom|category:<name>|dir:<abs>",
+       "order": "random|sequential|reverse"}
+      Missing/invalid fields fall back to source=all, order=random.
+
+  $XDG_CONFIG_HOME/GXDE/gxde-wallpaper-chooser/categories.json
+      {"version": 1, "categories": [{"name": ..., "paths": [...]}]}
+
+  $XDG_CONFIG_HOME/GXDE/gxde-wallpaper-chooser/folders.json
+      {"version": 1, "folders": [...]}
+
+  $XDG_CONFIG_HOME/GXDE/gxde-wallpaper-chooser/slideshow-state.json
+      {"version": 1, "source": ..., "order": ..., "last_change": <unix time>,
+       "last_file": ..., "showed": [...]}
+      Written atomically (temp file + os.replace).
+
+Interval policy: GSettings ``com.deepin.dde.appearance`` key
+``wallpaper-slideshow`` (``""`` off, seconds, ``login`` or ``wakeup``).
+
+Test/debug environment overrides (defaults follow the contract above):
+
+  GXDE_WALLPAPER_SLIDESHOW_CONFIG_DIR       chooser config directory
+  GXDE_WALLPAPER_SLIDESHOW_DRY_RUN          select/persist state, no switching
+  GXDE_WALLPAPER_SLIDESHOW_POLICY           override interval policy (testing);
+                                            avoids reading/writing GSettings
+  GXDE_WALLPAPER_SLIDESHOW_RUNTIME_DIR      login marker directory
+  GXDE_WALLPAPER_SLIDESHOW_CUSTOM_WALLPAPERS_DIR
+                                            custom wallpaper library directory
+  GXDE_WALLPAPER_SLIDESHOW_SYSTEM_DIRS      colon separated system wallpaper dirs
+  GXDE_WALLPAPER_SLIDESHOW_DEBUG            enable debug logging
+  GXDE_WALLPAPER_SLIDESHOW_DEBOUNCE_MS      config file monitor debounce delay
+  GXDE_WALLPAPER_SLIDESHOW_DEFAULT_WALLPAPERS
+                                            colon separated default fallback images
+  GXDE_WALLPAPER_SLIDESHOW_BUILTIN_DIRS     colon separated built-in fallback dirs
+  GXDE_WALLPAPER_SLIDESHOW_CACHE_DIR        cache dir for fallback-black.png
+  GXDE_WALLPAPER_SLIDESHOW_DYNAMIC_WALLPAPER_FILE
+                                            explicit dynamicWallpaper path; when
+                                            unset both $HOME/.config/... and
+                                            $XDG_CONFIG_HOME/... are watched
+  GXDE_WALLPAPER_SLIDESHOW_MANUAL_SOURCE_FILE
+                                            explicit lastWallpaperSource.json
+                                            path (original-path marker)
+  GXDE_WALLPAPER_SLIDESHOW_VIDEO_EVENT_TTL_MS
+                                            video self-apply self-event TTL (ms,
+                                            default 5000)
+
+The pure logic (configuration parsing, pool resolution, ordering and state) is
+kept independent of GLib/D-Bus so it can be unit-tested; the GLib main loop,
+file monitor, GSettings, logind and D-Bus calls live in the runtime classes.
+
+Failure handling: pool resolution rejects missing, unreadable, non-regular and
+invalid-content files without deleting anything.  Folder/category directories
+and ``dir:`` sources matching reserved wallpaper/library/anchor paths (``/``,
+``$HOME``, ``$HOME/.config``, XDG config/data, system wallpaper roots,
+custom-wallpapers or their ancestors) are skipped with a rate-limited warning
+so legacy ``folders.json`` data cannot trigger a full-disk scan; explicit
+single file paths inside those directories are still accepted.  If applying a selected
+candidate fails (file disappeared, panel returned false, D-Bus error, ...),
+the scheduler keeps trying the next candidate within the same round, at most
+len(pool) attempts.  Sequential/reverse rounds advance last_file past failed
+candidates; random rounds record failed candidates in ``showed`` so they are
+not retried within the round.  A successful candidate is persisted to
+slideshow-state.json.  If every candidate fails (or the pool is empty), the
+all-invalid fallback chain runs without touching playlist state: default
+wallpapers (default_background.jpg / desktop.jpg) -> built-in wallpaper dirs
+enumerated one by one by canonical path -> a generated pure black PNG in the
+GXDE cache directory.  Fallback log messages are rate limited, and user files
+are never deleted or copied.
+
+Manual wallpaper changes: changes to GSettings ``background-uris`` or to the
+desktop panel/chooser ``dynamicWallpaper`` files are treated as manual when
+not caused by our own apply.  Self-applied events are suppressed during the
+in-flight switch and a short grace window after it (~2s); videos additionally
+keep a short path TTL (~5s, configurable) so an asynchronous panel write to
+``dynamicWallpaper`` is ignored without permanently blacklisting the path.
+Once the window/TTL expires, re-selecting a previously played image/video is
+recognized as a manual change again.  ``dynamicWallpaper`` is watched at both
+``$HOME/.config/GXDE/dde-file-manager/dynamicWallpaper`` (the real writer path
+used by panel/chooser/FileUtils) and
+``$XDG_CONFIG_HOME/GXDE/dde-file-manager/dynamicWallpaper``; the newer valid
+video wins.
+
+Scheme A auto-add: when the slideshow is enabled (seconds/login/wakeup) and a
+manual wallpaper change is detected, the current wallpaper is added to the
+active playlist source.  For ``category:<name>`` the original wallpaper path
+(recovered from the chooser/panel/FileUtils ``lastWallpaperSource.json``
+marker when it matches the current content, else the current path) is
+appended to categories.json, with same path / filename+size+MD5 dedupe and
+no replacement of same-named different-content files.  For ``dir:<folder>``:
+files already inside the folder are a no-op; external files < 100 MiB are
+copied into the folder; external files >= 100 MiB are symlinked to the
+original file (never to the custom-wallpapers cache, which is skipped for
+large files); name conflicts get `` (N)`` suffixes and filename+size->MD5
+dedupe avoids duplicates without overwriting.  ``all``/``system``/``custom``
+sources and disabled slideshow do not auto-add; no "unnamed category" is
+created.  The marker lives at
+``$HOME/.config/GXDE/dde-file-manager/lastWallpaperSource.json`` (the XDG path
+is also read) and is written by manual desktop wallpaper setting, never by
+the slideshow's transient applies.
+
+After auto-add (or when it does not apply), the actual added/existing path in
+the pool is recorded in playlist state (sequential/reverse last_file; random
+showed + last_file); numeric policies restart their full interval from the
+manual change, while login/wakeup policies never arm a timer.  Slideshow
+keeps running and overrides/continues on the next trigger.  A manual set to
+the exact same wallpaper value may not emit a change event; manual changes
+during the switch/self-apply suppression window may be ignored.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import hashlib
+import json
+import logging
+import os
+import random
+import re
+import shutil
+import signal
+import struct
+import sys
+import tempfile
+import time
+import zlib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from urllib.parse import unquote, urlparse
+
+APP_NAME = "gxde-wallpaper-slideshow"
+__version__ = "1.0.0"
+
+LOG = logging.getLogger(APP_NAME)
+
+# ---------------------------------------------------------------------------
+# Contract constants
+# ---------------------------------------------------------------------------
+
+DEFAULT_SOURCE = "all"
+DEFAULT_ORDER = "random"
+ORDER_RANDOM = "random"
+ORDER_SEQUENTIAL = "sequential"
+ORDER_REVERSE = "reverse"
+VALID_ORDERS = (ORDER_RANDOM, ORDER_SEQUENTIAL, ORDER_REVERSE)
+
+SOURCE_ALL = "all"
+SOURCE_SYSTEM = "system"
+SOURCE_CUSTOM = "custom"
+SOURCE_CATEGORY_PREFIX = "category:"
+SOURCE_DIR_PREFIX = "dir:"
+
+STATE_VERSION = 1
+STATE_FILENAME = "slideshow-state.json"
+SETTINGS_FILENAME = "slideshow.json"
+CATEGORIES_FILENAME = "categories.json"
+FOLDERS_FILENAME = "folders.json"
+WATCHED_CONFIG_FILES = frozenset({
+    SETTINGS_FILENAME,
+    CATEGORIES_FILENAME,
+    FOLDERS_FILENAME,
+})
+
+LOGIN_MARKER_FILENAME = "gxde-daemon-wallpaper-slideshow-login"
+
+SYSTEM_WALLPAPER_DIRS = (
+    "/usr/share/wallpapers/deepin",
+    "/usr/share/wallpapers/gxde",
+)
+
+# All-invalid fallback chain: default wallpaper(s) -> built-in wallpapers
+# (sorted by canonical path) -> generated pure black PNG.
+DEFAULT_FALLBACK_WALLPAPERS = (
+    "/usr/share/backgrounds/default_background.jpg",
+    "/usr/share/wallpapers/deepin/desktop.jpg",
+)
+BUILTIN_WALLPAPER_DIRS = (
+    "/usr/share/wallpapers",
+    "/usr/local/share/wallpapers",
+    "/usr/share/backgrounds",
+    "/usr/local/share/backgrounds",
+)
+FALLBACK_BLACK_FILENAME = "fallback-black.png"
+DEFAULT_DYNAMIC_WALLPAPER_RELATIVE = ("GXDE", "dde-file-manager",
+                                      "dynamicWallpaper")
+MANUAL_SOURCE_FILENAME = "lastWallpaperSource.json"
+DEFAULT_MANUAL_SOURCE_RELATIVE = ("GXDE", "dde-file-manager",
+                                  MANUAL_SOURCE_FILENAME)
+# Manual wallpapers >= 100 MiB are symlinked into a dir: source instead of
+# copied; files below this limit are copied self-contained.
+AUTO_ADD_SIZE_LIMIT_BYTES = 100 * 1024 * 1024
+
+# Keep the same lists as gxde-wallpaper-chooser so the chooser and the
+# scheduler agree on what counts as a wallpaper candidate.  Candidates are
+# additionally validated by GIO content type below.
+IMAGE_EXTENSIONS = frozenset({
+    "jpg", "jpeg", "png", "bmp", "tiff", "tif", "gif",
+})
+VIDEO_EXTENSIONS = frozenset({
+    "mp4", "mkv", "webm", "avi", "mov", "m4v", "mpg", "mpeg", "wmv", "flv",
+    "ts", "3gp", "ogv",
+})
+SUPPORTED_EXTENSIONS = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS
+
+# GIO's content-only sniffing reports a few video containers with an
+# application/* type.  Map those to video/* when the file content really is a
+# media container; a text/binary file merely renamed to .mkv/.wmv still
+# sniffs as text/plain or application/octet-stream and is rejected.
+VIDEO_CONTAINER_CONTENT_TYPES = {
+    "application/x-matroska": "video/x-matroska",
+    "application/vnd.ms-asf": "video/x-ms-wmv",
+    "application/ogg": "video/ogg",
+    "application/x-ogg": "video/ogg",
+}
+
+MEDIA_KIND_IMAGE = "image"
+MEDIA_KIND_VIDEO = "video"
+
+# GSettings policy constants.
+SCHEMA_ID = "com.deepin.dde.appearance"
+SCHEMA_KEY_WALLPAPER_SLIDESHOW = "wallpaper-slideshow"
+SCHEMA_KEY_BACKGROUND_URIS = "background-uris"
+
+POLICY_OFF = "off"
+POLICY_SECONDS = "seconds"
+POLICY_LOGIN = "login"
+POLICY_WAKEUP = "wakeup"
+POLICY_INVALID = "invalid"
+
+# A seconds policy must fit comfortably in GLib's millisecond timeout range
+# (GLib documents g_timeout_add_seconds as safe up to 49 days).  30 days is
+# far beyond any practical wallpaper interval and always fits.
+MAX_INTERVAL_SECONDS = 30 * 24 * 60 * 60
+
+# D-Bus endpoints.
+APPEARANCE_SERVICE = "com.deepin.daemon.Appearance"
+APPEARANCE_PATH = "/com/deepin/daemon/Appearance"
+APPEARANCE_IFACE = "com.deepin.daemon.Appearance"
+
+DESKTOP_SERVICE = "com.deepin.dde.desktop"
+DESKTOP_PATH = "/com/deepin/dde/desktop"
+DESKTOP_IFACE = "com.deepin.dde.desktop"
+
+LOGIN1_SERVICE = "org.freedesktop.login1"
+LOGIN1_PATH = "/org/freedesktop/login1"
+LOGIN1_IFACE = "org.freedesktop.login1.Manager"
+LOGIN1_SLEEP_SIGNAL = "PrepareForSleep"
+
+# Default timeouts.  D-Bus calls are asynchronous, so these only bound how
+# long a single switch may stay in flight; they never block the GLib loop.
+APPEARANCE_TIMEOUT_MS = 5000
+DESKTOP_STOP_TIMEOUT_MS = 3000
+DESKTOP_TRANSIENT_TIMEOUT_MS = 10000
+DESKTOP_LEGACY_VIDEO_TIMEOUT_MS = 20000
+DEFAULT_DEBOUNCE_MS = 300
+DEFAULT_FALLBACK_LOG_INTERVAL = 60.0
+DEFAULT_MANUAL_SUPPRESS_SECONDS = 2.0
+DEFAULT_MANUAL_DEBOUNCE_MS = 120
+# Dynamic-wallpaper self-apply events may be written asynchronously by the
+# desktop panel; keep a short TTL for video paths only (images never get a
+# path blacklist, so re-selecting a previously played image is manual again
+# once the suppression window expires).
+DEFAULT_VIDEO_SELF_EVENT_TTL_SECONDS = 5.0
+
+
+# ---------------------------------------------------------------------------
+# Small environment / filesystem helpers
+# ---------------------------------------------------------------------------
+
+def _env_override(name: str) -> Optional[str]:
+    value = os.environ.get(name)
+    if value is None:
+        return None
+    value = value.strip()
+    return value or None
+
+
+def _env_truthy(name: str) -> bool:
+    if name not in os.environ:
+        return False
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _env_int(name: str, default: int, minimum: int, maximum: int) -> int:
+    raw = _env_override(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw, 10)
+    except ValueError:
+        LOG.warning("Ignoring invalid %s=%r; using %d", name, raw, default)
+        return default
+    if value < minimum or value > maximum:
+        LOG.warning("Ignoring out-of-range %s=%r; using %d", name, raw, default)
+        return default
+    return value
+
+
+def home_dir() -> str:
+    raw = os.environ.get("HOME", "").strip()
+    if raw:
+        return os.path.abspath(os.path.expanduser(raw))
+    return os.path.abspath(os.path.expanduser("~"))
+
+
+def xdg_config_home() -> str:
+    raw = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if raw:
+        return os.path.abspath(os.path.expanduser(raw))
+    return os.path.join(home_dir(), ".config")
+
+
+def xdg_data_home() -> str:
+    raw = os.environ.get("XDG_DATA_HOME", "").strip()
+    if raw:
+        return os.path.abspath(os.path.expanduser(raw))
+    return os.path.join(home_dir(), ".local", "share")
+
+
+def default_config_dir() -> str:
+    override = _env_override("GXDE_WALLPAPER_SLIDESHOW_CONFIG_DIR")
+    if override:
+        return os.path.abspath(os.path.expanduser(override))
+    return os.path.join(xdg_config_home(), "GXDE", "gxde-wallpaper-chooser")
+
+
+def default_custom_wallpapers_dir() -> str:
+    override = _env_override("GXDE_WALLPAPER_SLIDESHOW_CUSTOM_WALLPAPERS_DIR")
+    if override:
+        return os.path.abspath(os.path.expanduser(override))
+    return os.path.join(
+        xdg_config_home(), "deepin", "dde-daemon", "appearance",
+        "custom-wallpapers")
+
+
+def default_system_wallpaper_dirs() -> Tuple[str, ...]:
+    if "GXDE_WALLPAPER_SLIDESHOW_SYSTEM_DIRS" in os.environ:
+        raw = os.environ.get("GXDE_WALLPAPER_SLIDESHOW_SYSTEM_DIRS", "")
+        dirs = []
+        for item in raw.split(os.pathsep):
+            item = item.strip()
+            if item:
+                dirs.append(os.path.abspath(os.path.expanduser(item)))
+        return tuple(dirs)
+    return SYSTEM_WALLPAPER_DIRS
+
+
+def default_runtime_dir() -> str:
+    override = _env_override("GXDE_WALLPAPER_SLIDESHOW_RUNTIME_DIR")
+    if override:
+        return os.path.abspath(os.path.expanduser(override))
+    return os.path.join("/run/user", str(os.getuid()))
+
+
+def xdg_cache_home() -> str:
+    raw = os.environ.get("XDG_CACHE_HOME", "").strip()
+    if raw:
+        return os.path.abspath(os.path.expanduser(raw))
+    return os.path.join(home_dir(), ".cache")
+
+
+def xdg_data_dirs() -> List[str]:
+    dirs: List[str] = [xdg_data_home()]
+    raw_dirs = os.environ.get("XDG_DATA_DIRS", "").strip() \
+        or "/usr/local/share:/usr/share"
+    for item in raw_dirs.split(os.pathsep):
+        item = item.strip()
+        if item:
+            path = os.path.abspath(os.path.expanduser(item))
+            if path not in dirs:
+                dirs.append(path)
+    return dirs
+
+
+def default_fallback_paths() -> Tuple[str, ...]:
+    """Default wallpaper(s) tried first by the all-invalid fallback chain."""
+    if "GXDE_WALLPAPER_SLIDESHOW_DEFAULT_WALLPAPERS" in os.environ:
+        raw = os.environ.get("GXDE_WALLPAPER_SLIDESHOW_DEFAULT_WALLPAPERS", "")
+        return tuple(
+            os.path.abspath(os.path.expanduser(item.strip()))
+            for item in raw.split(os.pathsep) if item.strip())
+    return DEFAULT_FALLBACK_WALLPAPERS
+
+
+def default_builtin_wallpaper_dirs() -> Tuple[str, ...]:
+    """Built-in wallpaper root dirs enumerated (sorted by file canonical path)."""
+    if "GXDE_WALLPAPER_SLIDESHOW_BUILTIN_DIRS" in os.environ:
+        raw = os.environ.get("GXDE_WALLPAPER_SLIDESHOW_BUILTIN_DIRS", "")
+        return tuple(
+            os.path.abspath(os.path.expanduser(item.strip()))
+            for item in raw.split(os.pathsep) if item.strip())
+    dirs: List[str] = list(BUILTIN_WALLPAPER_DIRS)
+    for data_dir in xdg_data_dirs():
+        for sub in ("wallpapers", "backgrounds"):
+            candidate = os.path.join(data_dir, sub)
+            if candidate not in dirs:
+                dirs.append(candidate)
+    return tuple(dirs)
+
+
+def default_black_cache_dir() -> str:
+    override = _env_override("GXDE_WALLPAPER_SLIDESHOW_CACHE_DIR")
+    if override:
+        return os.path.abspath(os.path.expanduser(override))
+    return os.path.join(xdg_cache_home(), "GXDE", "gxde-wallpaper-slideshow")
+
+
+def black_png_path(cache_dir: Optional[str] = None) -> str:
+    directory = (os.path.abspath(os.path.expanduser(cache_dir))
+                 if cache_dir is not None else default_black_cache_dir())
+    return os.path.join(directory, FALLBACK_BLACK_FILENAME)
+
+
+def default_dynamic_wallpaper_paths() -> Tuple[str, ...]:
+    """dynamicWallpaper file candidates used by panel/chooser/FileUtils.
+
+    The desktop panel, chooser and FileUtils write
+    ``$HOME/.config/GXDE/dde-file-manager/dynamicWallpaper`` even when
+    XDG_CONFIG_HOME is redirected.  We watch both the writer's real path and
+    the XDG-redirected path for compatibility; explicit test override wins.
+    """
+    override = _env_override("GXDE_WALLPAPER_SLIDESHOW_DYNAMIC_WALLPAPER_FILE")
+    if override:
+        return (os.path.abspath(os.path.expanduser(override)),)
+    paths = [
+        os.path.join(home_dir(), ".config",
+                     *DEFAULT_DYNAMIC_WALLPAPER_RELATIVE),
+        os.path.join(xdg_config_home(), *DEFAULT_DYNAMIC_WALLPAPER_RELATIVE),
+    ]
+    deduped: List[str] = []
+    for path in paths:
+        normalized = os.path.normpath(os.path.abspath(path))
+        if normalized not in deduped:
+            deduped.append(normalized)
+    return tuple(deduped)
+
+
+def default_dynamic_wallpaper_path() -> str:
+    return default_dynamic_wallpaper_paths()[0]
+
+
+def default_manual_source_paths() -> Tuple[str, ...]:
+    """lastWallpaperSource.json candidates (original-path marker).
+
+    The chooser/panel/FileUtils write the marker under
+    ``$HOME/.config/GXDE/dde-file-manager/`` even when XDG_CONFIG_HOME is
+    redirected; the XDG path is also watched/read for compatibility.  An
+    explicit ``GXDE_WALLPAPER_SLIDESHOW_MANUAL_SOURCE_FILE`` override wins.
+    """
+    override = _env_override("GXDE_WALLPAPER_SLIDESHOW_MANUAL_SOURCE_FILE")
+    if override:
+        return (os.path.abspath(os.path.expanduser(override)),)
+    paths = [
+        os.path.join(home_dir(), ".config", *DEFAULT_MANUAL_SOURCE_RELATIVE),
+        os.path.join(xdg_config_home(), *DEFAULT_MANUAL_SOURCE_RELATIVE),
+    ]
+    deduped: List[str] = []
+    for path in paths:
+        normalized = os.path.normpath(os.path.abspath(path))
+        if normalized not in deduped:
+            deduped.append(normalized)
+    return tuple(deduped)
+
+
+def default_manual_source_path() -> str:
+    return default_manual_source_paths()[0]
+
+
+def file_uri_to_path(value: Any) -> Optional[str]:
+    """Convert a file:// URI or absolute path to a local path."""
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if not value:
+        return None
+    if value.startswith("file://"):
+        parsed = urlparse(value)
+        if parsed.scheme != "file":
+            return None
+        path = unquote(parsed.path)
+        if parsed.netloc and parsed.netloc not in ("", "localhost"):
+            path = "//" + parsed.netloc + path
+        return path or None
+    if os.path.isabs(value):
+        return value
+    return None
+
+
+def _normalize_local_path(path_or_url: Any) -> str:
+    """Normalize a path/URI like chooser's normalizedLocalPath().
+
+    Resolves symlinks for existing paths and falls back to a clean absolute
+    path otherwise.
+    """
+    local = file_uri_to_path(path_or_url)
+    if local is None:
+        if not isinstance(path_or_url, str) or not path_or_url.strip():
+            return ""
+        local = os.path.expanduser(path_or_url.strip())
+    if not os.path.isabs(local):
+        local = os.path.abspath(local)
+    try:
+        if os.path.exists(local) or os.path.islink(local):
+            return os.path.realpath(local)
+    except OSError:
+        pass
+    return os.path.normpath(local)
+
+
+def _path_under_root(path: str, root: str) -> bool:
+    if not path or not root:
+        return False
+    if root == "/":
+        return path.startswith("/")
+    return path.startswith(root + "/")
+
+
+def _path_inside_or_equal(path: str, root: str) -> bool:
+    return path == root or _path_under_root(path, root)
+
+
+def system_wallpaper_roots() -> Tuple[str, ...]:
+    """System wallpaper root directories (mirrors chooser's roots)."""
+    roots: List[str] = list(BUILTIN_WALLPAPER_DIRS)
+    for data_dir in xdg_data_dirs():
+        roots.append(os.path.join(data_dir, "wallpapers"))
+        roots.append(os.path.join(data_dir, "backgrounds"))
+    deduped: List[str] = []
+    for root in roots:
+        normalized = os.path.normpath(os.path.abspath(os.path.expanduser(root)))
+        if normalized not in deduped:
+            deduped.append(normalized)
+    return tuple(deduped)
+
+
+def custom_wallpaper_library_dirs(
+        custom_dir: Optional[str] = None) -> Tuple[str, ...]:
+    libraries: List[str] = []
+    if custom_dir is not None:
+        libraries.append(os.path.abspath(os.path.expanduser(custom_dir)))
+    else:
+        libraries.append(default_custom_wallpapers_dir())
+    # Also protect the conventional ~/.config library path even when
+    # XDG_CONFIG_HOME is redirected.
+    libraries.append(os.path.join(
+        home_dir(), ".config", "deepin", "dde-daemon", "appearance",
+        "custom-wallpapers"))
+    deduped: List[str] = []
+    for library in libraries:
+        normalized = os.path.normpath(os.path.abspath(library))
+        if normalized not in deduped:
+            deduped.append(normalized)
+    return tuple(deduped)
+
+
+def reserved_wallpaper_source_roots(
+        custom_dir: Optional[str] = None) -> Tuple[str, ...]:
+    return (tuple(system_wallpaper_roots())
+            + tuple(custom_wallpaper_library_dirs(custom_dir)))
+
+
+def protected_wallpaper_anchors() -> Tuple[str, ...]:
+    home = home_dir()
+    anchors = [
+        home,
+        os.path.join(home, ".config"),
+        xdg_config_home(),
+        xdg_data_home(),
+    ]
+    deduped: List[str] = []
+    for anchor in anchors:
+        normalized = os.path.normpath(os.path.abspath(anchor))
+        if normalized not in deduped:
+            deduped.append(normalized)
+    return tuple(deduped)
+
+
+def is_reserved_wallpaper_dir(dir_path: Any,
+                              custom_dir: Optional[str] = None) -> bool:
+    """Return True when *dir_path* must not be scanned as a folder source.
+
+    Rules align with gxde-wallpaper-chooser's isReservedWallpaperDir():
+    system wallpaper roots and the custom-wallpapers library cover the
+    directory itself, its descendants and its ancestors; protected anchors
+    (``$HOME``, ``$HOME/.config``, current XDG config/data dirs) cover
+    themselves and their ancestors.  Ordinary user folders such as
+    ``~/Pictures``, or descendants like ``~/.config/my-wallpapers``, remain
+    allowed.  Explicit single files are handled separately by callers.
+    """
+    directory = _normalize_local_path(dir_path)
+    if not directory:
+        return False
+
+    for root in reserved_wallpaper_source_roots(custom_dir):
+        root_norm = _normalize_local_path(root)
+        if not root_norm:
+            continue
+        if (_path_inside_or_equal(directory, root_norm)
+                or _path_under_root(root_norm, directory)):
+            return True
+
+    for anchor in protected_wallpaper_anchors():
+        anchor_norm = _normalize_local_path(anchor)
+        if not anchor_norm:
+            continue
+        if directory == anchor_norm or _path_under_root(anchor_norm,
+                                                        directory):
+            return True
+    return False
+
+
+def config_file(config_dir: str, filename: str) -> str:
+    return os.path.join(config_dir, filename)
+
+
+def state_path(config_dir: str) -> str:
+    return config_file(config_dir, STATE_FILENAME)
+
+
+def atomic_write_bytes(path: str, data: bytes, mode: int = 0o644) -> None:
+    """Write *data* to *path* atomically using a temp file and os.replace()."""
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd, temp_path = tempfile.mkstemp(
+        prefix="." + os.path.basename(path) + ".",
+        suffix=".tmp",
+        dir=directory,
+    )
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temp_path, mode)
+        os.replace(temp_path, path)
+    except BaseException:
+        try:
+            os.unlink(temp_path)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_write(path: str, text: str, mode: int = 0o644) -> None:
+    """Write *text* to *path* atomically using a temp file and os.replace()."""
+    atomic_write_bytes(path, text.encode("utf-8"), mode)
+
+
+# Pool warnings are rate limited so an empty/broken source does not spam the
+# log on every timer tick; the first occurrence is always logged.
+POOL_WARNING_INTERVAL = 60.0
+_pool_warning_times: Dict[str, float] = {}
+
+
+def _pool_warn(key: str, message: str, *args) -> None:
+    now = time.monotonic()
+    last = _pool_warning_times.get(key)
+    if last is not None and (now - last) < POOL_WARNING_INTERVAL:
+        LOG.debug("(throttled) " + message, *args)
+        return
+    _pool_warning_times[key] = now
+    LOG.warning(message, *args)
+
+
+# ---------------------------------------------------------------------------
+# Pure configuration logic
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class SlideshowSettings:
+    source: str = DEFAULT_SOURCE
+    order: str = DEFAULT_ORDER
+
+
+@dataclass(frozen=True)
+class MediaFile:
+    path: str
+    kind: str
+    content_type: str = ""
+
+
+@dataclass(frozen=True)
+class Category:
+    name: str
+    paths: Tuple[str, ...] = ()
+
+
+@dataclass
+class SlideshowState:
+    source: str = DEFAULT_SOURCE
+    order: str = DEFAULT_ORDER
+    last_change: int = 0
+    last_file: str = ""
+    showed: List[str] = field(default_factory=list)
+    version: int = STATE_VERSION
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "version": STATE_VERSION,
+            "source": self.source,
+            "order": self.order,
+            "last_change": self.last_change,
+            "last_file": self.last_file,
+            "showed": list(self.showed),
+        }
+
+
+@dataclass(frozen=True)
+class ReloadResult:
+    settings: SlideshowSettings
+    previous_source: str
+    previous_order: str
+    settings_changed: bool
+    source_changed: bool
+    order_changed: bool
+    state_reset: bool
+
+
+@dataclass(frozen=True)
+class Policy:
+    kind: str = POLICY_OFF
+    seconds: int = 0
+    raw: str = ""
+
+
+def parse_source(raw: Any) -> Optional[str]:
+    """Normalize a source value; return None when it is invalid.
+
+    Valid values are ``all``, ``system``, ``custom``, ``category:<name>`` and
+    ``dir:<absolute path>`` (matching gxde-wallpaper-chooser).
+    """
+    if not isinstance(raw, str):
+        return None
+    value = raw.strip()
+    if value in (SOURCE_ALL, SOURCE_SYSTEM, SOURCE_CUSTOM):
+        return value
+    if value.startswith(SOURCE_CATEGORY_PREFIX):
+        name = value[len(SOURCE_CATEGORY_PREFIX):].strip()
+        if not name:
+            return None
+        return SOURCE_CATEGORY_PREFIX + name
+    if value.startswith(SOURCE_DIR_PREFIX):
+        path = value[len(SOURCE_DIR_PREFIX):].strip()
+        if not path or not os.path.isabs(path):
+            return None
+        return SOURCE_DIR_PREFIX + os.path.normpath(path)
+    return None
+
+
+def parse_order(raw: Any) -> Optional[str]:
+    if not isinstance(raw, str):
+        return None
+    value = raw.strip()
+    if value in VALID_ORDERS:
+        return value
+    return None
+
+
+def normalize_settings(raw: Any) -> Tuple[SlideshowSettings, List[str]]:
+    """Convert decoded slideshow.json data into validated settings.
+
+    Missing or invalid values fall back to source=all / order=random.  The
+    second return value contains human readable warnings for the caller log.
+    """
+    warnings: List[str] = []
+    if not isinstance(raw, dict):
+        warnings.append("slideshow.json root is not a JSON object; using defaults")
+        return SlideshowSettings(), warnings
+
+    if "version" in raw:
+        version = raw.get("version")
+        if not isinstance(version, int) or isinstance(version, bool) or version != 1:
+            warnings.append(
+                "unsupported slideshow.json version %r; using defaults" % (version,))
+            return SlideshowSettings(), warnings
+
+    source_raw = raw.get("source", DEFAULT_SOURCE)
+    source = parse_source(source_raw)
+    if source is None:
+        warnings.append(
+            "invalid slideshow source %r; falling back to %r"
+            % (source_raw, DEFAULT_SOURCE))
+        source = DEFAULT_SOURCE
+
+    order_raw = raw.get("order", DEFAULT_ORDER)
+    order = parse_order(order_raw)
+    if order is None:
+        warnings.append(
+            "invalid slideshow order %r; falling back to %r"
+            % (order_raw, DEFAULT_ORDER))
+        order = DEFAULT_ORDER
+
+    return SlideshowSettings(source=source, order=order), warnings
+
+
+def load_slideshow_settings(config_dir: str) -> SlideshowSettings:
+    path = config_file(config_dir, SETTINGS_FILENAME)
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except FileNotFoundError:
+        LOG.info("%s not found; using defaults source=%s order=%s",
+                 path, DEFAULT_SOURCE, DEFAULT_ORDER)
+        return SlideshowSettings()
+    except (OSError, ValueError) as exc:
+        LOG.warning("Failed to read %s (%s); using defaults source=%s order=%s",
+                    path, exc, DEFAULT_SOURCE, DEFAULT_ORDER)
+        return SlideshowSettings()
+
+    settings, warnings = normalize_settings(raw)
+    for warning in warnings:
+        LOG.warning("%s: %s", path, warning)
+    return settings
+
+
+def load_categories(config_dir: str) -> List[Category]:
+    path = config_file(config_dir, CATEGORIES_FILENAME)
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except FileNotFoundError:
+        LOG.debug("%s not found; no user categories", path)
+        return []
+    except (OSError, ValueError) as exc:
+        LOG.warning("Failed to read %s: %s; ignoring user categories", path, exc)
+        return []
+
+    if not isinstance(raw, dict):
+        LOG.warning("%s: root is not a JSON object; ignoring user categories",
+                    path)
+        return []
+    items = raw.get("categories")
+    if not isinstance(items, list):
+        LOG.warning("%s: 'categories' is not a list; ignoring user categories",
+                    path)
+        return []
+
+    categories: List[Category] = []
+    seen_names: Set[str] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            LOG.warning("%s: skipping non-object category entry", path)
+            continue
+        name = item.get("name")
+        if not isinstance(name, str) or not name.strip():
+            LOG.warning("%s: skipping category without a valid name", path)
+            continue
+        name = name.strip()
+        if name in seen_names:
+            LOG.warning("%s: ignoring duplicate category name %r", path, name)
+            continue
+        seen_names.add(name)
+
+        paths_raw = item.get("paths", [])
+        paths: List[str] = []
+        if isinstance(paths_raw, list):
+            for path_value in paths_raw:
+                if not isinstance(path_value, str):
+                    continue
+                path_value = path_value.strip()
+                if path_value and path_value not in paths:
+                    paths.append(path_value)
+        categories.append(Category(name=name, paths=tuple(paths)))
+    return categories
+
+
+def load_folders(config_dir: str) -> List[str]:
+    path = config_file(config_dir, FOLDERS_FILENAME)
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except FileNotFoundError:
+        LOG.debug("%s not found; no user folders", path)
+        return []
+    except (OSError, ValueError) as exc:
+        LOG.warning("Failed to read %s: %s; ignoring user folders", path, exc)
+        return []
+
+    if not isinstance(raw, dict):
+        LOG.warning("%s: root is not a JSON object; ignoring user folders", path)
+        return []
+    items = raw.get("folders")
+    if not isinstance(items, list):
+        LOG.warning("%s: 'folders' is not a list; ignoring user folders", path)
+        return []
+
+    folders: List[str] = []
+    for item in items:
+        if not isinstance(item, str):
+            LOG.warning("%s: skipping non-string folder entry", path)
+            continue
+        item = item.strip()
+        if not item:
+            continue
+        if not os.path.isabs(item):
+            LOG.warning("%s: ignoring non-absolute folder %r", path, item)
+            continue
+        item = os.path.normpath(item)
+        if item not in folders:
+            folders.append(item)
+    return folders
+
+
+def load_state(config_dir: str, settings: SlideshowSettings
+               ) -> Tuple[SlideshowState, bool]:
+    """Load slideshow-state.json.
+
+    Returns ``(state, reset_needed)``.  When the stored source/order differ
+    from the current configuration, showed/last_file are reset (and the
+    caller persists the reset state).  A missing state file is not an error.
+    """
+    path = state_path(config_dir)
+    fresh = SlideshowState(source=settings.source, order=settings.order)
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except FileNotFoundError:
+        LOG.info("%s not found; starting with fresh state", path)
+        return fresh, False
+    except (OSError, ValueError) as exc:
+        LOG.warning("Failed to read %s (%s); resetting slideshow state",
+                    path, exc)
+        return fresh, True
+
+    if not isinstance(raw, dict):
+        LOG.warning("%s: root is not a JSON object; resetting slideshow state",
+                    path)
+        return fresh, True
+
+    if "version" in raw:
+        version = raw.get("version")
+        if not isinstance(version, int) or isinstance(version, bool) \
+                or version != STATE_VERSION:
+            LOG.warning("%s: unsupported version %r; resetting slideshow state",
+                        path, version)
+            return fresh, True
+
+    state_source = raw.get("source")
+    state_order = raw.get("order")
+    state = SlideshowState(
+        source=state_source if isinstance(state_source, str) else "",
+        order=state_order if isinstance(state_order, str) else "",
+    )
+
+    last_change = raw.get("last_change", 0)
+    if isinstance(last_change, (int, float)) and not isinstance(last_change, bool):
+        state.last_change = int(last_change)
+    else:
+        LOG.warning("%s: invalid last_change %r; using 0", path, last_change)
+
+    last_file = raw.get("last_file", "")
+    if isinstance(last_file, str):
+        state.last_file = last_file
+    elif last_file is not None:
+        LOG.warning("%s: invalid last_file %r; using empty", path, last_file)
+
+    showed = raw.get("showed", [])
+    if isinstance(showed, list):
+        seen: Set[str] = set()
+        for item in showed:
+            if isinstance(item, str) and item not in seen:
+                seen.add(item)
+                state.showed.append(item)
+    elif showed is not None:
+        LOG.warning("%s: invalid showed list; using empty", path)
+
+    if state.source != settings.source or state.order != settings.order:
+        LOG.info(
+            "Slideshow state source/order (%r/%r) differs from configuration "
+            "(%r/%r); resetting last_file/showed",
+            state.source, state.order, settings.source, settings.order)
+        state.source = settings.source
+        state.order = settings.order
+        state.last_file = ""
+        state.showed = []
+        state.version = STATE_VERSION
+        return state, True
+    return state, False
+
+
+def save_state(config_dir: str, state: SlideshowState) -> bool:
+    path = state_path(config_dir)
+    payload = json.dumps(state.to_dict(), ensure_ascii=False, indent=2) + "\n"
+    try:
+        atomic_write(path, payload)
+    except OSError as exc:
+        LOG.error("Failed to save slideshow state %s: %s", path, exc)
+        return False
+    LOG.debug("Saved slideshow state to %s", path)
+    return True
+
+
+def read_login_marker(path: str) -> Optional[str]:
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            return handle.read().strip()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        LOG.warning("Failed to read login marker %s: %s", path, exc)
+        return None
+
+
+def write_login_marker(runtime_dir: str, session_id: str) -> bool:
+    marker = os.path.join(runtime_dir, LOGIN_MARKER_FILENAME)
+    try:
+        atomic_write(marker, session_id)
+    except OSError as exc:
+        LOG.warning("Failed to write login marker %s: %s", marker, exc)
+        return False
+    return True
+
+
+def current_session_id() -> str:
+    """Return XDG_SESSION_ID, falling back to /proc/self/sessionid."""
+    session_id = os.environ.get("XDG_SESSION_ID", "").strip()
+    if session_id:
+        return session_id
+    try:
+        with open("/proc/self/sessionid", "r", encoding="utf-8") as handle:
+            return handle.read().strip()
+    except OSError:
+        return ""
+
+
+def parse_policy(raw: Any) -> Policy:
+    """Parse the GSettings wallpaper-slideshow policy value."""
+    if raw is None:
+        return Policy(kind=POLICY_OFF, raw="")
+    if not isinstance(raw, str):
+        raw = str(raw)
+    value = raw.strip()
+    if value == "":
+        return Policy(kind=POLICY_OFF, raw=raw)
+    if value == POLICY_LOGIN:
+        return Policy(kind=POLICY_LOGIN, raw=raw)
+    if value == POLICY_WAKEUP:
+        return Policy(kind=POLICY_WAKEUP, raw=raw)
+    if re.fullmatch(r"[0-9]+", value):
+        seconds = int(value, 10)
+        if 1 <= seconds <= MAX_INTERVAL_SECONDS:
+            return Policy(kind=POLICY_SECONDS, seconds=seconds, raw=raw)
+    return Policy(kind=POLICY_INVALID, raw=raw)
+
+
+# ---------------------------------------------------------------------------
+# Pure ordering / state selection
+# ---------------------------------------------------------------------------
+
+def select_next(pool: Sequence[str], order: str, state: SlideshowState,
+                rng: Any = None, now: Optional[float] = None) -> Optional[str]:
+    """Select the next wallpaper and update *state* in place.
+
+    ``pool`` is normalized to unique canonical paths in ascending order (the
+    resolver already returns them that way; sorting here keeps the function
+    self-contained).  Returns None without touching state when the pool is
+    empty.
+    """
+    normalized = sorted(set(pool))
+    if not normalized:
+        return None
+    order = order if order in VALID_ORDERS else ORDER_RANDOM
+    last_file = state.last_file
+
+    if order == ORDER_SEQUENTIAL:
+        if last_file in normalized:
+            index = normalized.index(last_file)
+            selected = normalized[(index + 1) % len(normalized)]
+        else:
+            selected = normalized[0]
+    elif order == ORDER_REVERSE:
+        reversed_pool = list(reversed(normalized))
+        if last_file in reversed_pool:
+            index = reversed_pool.index(last_file)
+            selected = reversed_pool[(index + 1) % len(reversed_pool)]
+        else:
+            selected = reversed_pool[0]
+    else:
+        chooser = rng if rng is not None else random
+        showed = set(state.showed)
+        remaining = [item for item in normalized if item not in showed]
+        if not remaining:
+            # A full round has been shown; start a new round from a clean
+            # showed set.
+            state.showed = []
+            remaining = list(normalized)
+        # Avoid selecting last_file again immediately when there is a choice.
+        if len(normalized) > 1 and last_file and last_file in remaining:
+            alternatives = [item for item in remaining if item != last_file]
+            if alternatives:
+                remaining = alternatives
+        selected = chooser.choice(remaining)
+
+    state.last_file = selected
+    state.last_change = int(now if now is not None else time.time())
+    if selected not in state.showed:
+        state.showed.append(selected)
+    return selected
+
+
+class SelectionRound:
+    """One bounded round of candidate selection with failure tracking.
+
+    The round works on a copy of the current state so a total failure leaves
+    the previously persisted state untouched.  The caller drives the
+    asynchronous apply loop:
+
+      * ``next_candidate()`` returns the next candidate (at most len(pool)
+        times) and advances the working state past it for sequential/reverse
+        order;
+      * ``mark_failed(media)`` records a failed apply.  For random order the
+        failed candidate is added to the working ``showed`` list so it is not
+        retried within this round; sequential/reverse already advanced
+        ``last_file`` past it;
+      * ``mark_succeeded(media)`` records the successful candidate and returns
+        the working state to persist.  For sequential/reverse ``showed`` only
+        gains successfully applied files; for random it also contains the
+        failed candidates from this round.
+    """
+
+    def __init__(self, pool: Sequence[MediaFile], order: str,
+                 state: SlideshowState, rng: Any = None, epoch: int = 0
+                 ) -> None:
+        self.pool = list(pool)
+        self.order = order if order in VALID_ORDERS else ORDER_RANDOM
+        self.original_state = copy.deepcopy(state)
+        self.working_state = copy.deepcopy(state)
+        self.rng = rng if rng is not None else random
+        self.epoch = epoch
+        self._by_path: Dict[str, MediaFile] = {
+            item.path: item for item in self.pool}
+        self._paths: List[str] = sorted(self._by_path.keys())
+        self.attempts = 0
+        self.attempted: List[str] = []
+        self.failed: List[str] = []
+        self.success: Optional[MediaFile] = None
+        if self.order == ORDER_RANDOM and self._paths:
+            showed = set(self.working_state.showed)
+            if not any(path not in showed for path in self._paths):
+                # The previous random round covered the whole pool: start a
+                # fresh round in the working copy.  If this round fails
+                # completely the original (completed-round) state is kept.
+                self.working_state.showed = []
+
+    @property
+    def max_attempts(self) -> int:
+        return len(self._paths)
+
+    def attempted_paths(self) -> List[str]:
+        return list(self.attempted)
+
+    def failed_paths(self) -> List[str]:
+        return list(self.failed)
+
+    def _next_sequential(self) -> str:
+        paths = self._paths
+        last = self.working_state.last_file
+        if last in paths:
+            selected = paths[(paths.index(last) + 1) % len(paths)]
+        else:
+            selected = paths[0]
+        # Advance tentatively; a successful apply overwrites this with the
+        # same value, a failed apply keeps it advanced so the next candidate
+        # is tried.
+        self.working_state.last_file = selected
+        return selected
+
+    def _next_reverse(self) -> str:
+        reversed_paths = list(reversed(self._paths))
+        last = self.working_state.last_file
+        if last in reversed_paths:
+            selected = reversed_paths[
+                (reversed_paths.index(last) + 1) % len(reversed_paths)]
+        else:
+            selected = reversed_paths[0]
+        self.working_state.last_file = selected
+        return selected
+
+    def _next_random(self) -> Optional[str]:
+        showed = set(self.working_state.showed)
+        remaining = [path for path in self._paths if path not in showed]
+        if not remaining:
+            # Do not reset showed inside a round: failed/attempted candidates
+            # must not be retried again in the same round.
+            return None
+        last = self.working_state.last_file
+        if len(self._paths) > 1 and last and last in remaining:
+            alternatives = [path for path in remaining if path != last]
+            if alternatives:
+                remaining = alternatives
+        return self.rng.choice(remaining)
+
+    def next_candidate(self) -> Optional[MediaFile]:
+        """Return the next candidate, or None when the round cannot continue."""
+        if self.success is not None or self.attempts >= self.max_attempts:
+            return None
+        if not self._paths:
+            return None
+        if self.order == ORDER_SEQUENTIAL:
+            selected = self._next_sequential()
+        elif self.order == ORDER_REVERSE:
+            selected = self._next_reverse()
+        else:
+            selected = self._next_random()
+        if selected is None:
+            return None
+        self.attempts += 1
+        self.attempted.append(selected)
+        return self._by_path[selected]
+
+    def mark_failed(self, media: MediaFile, reason: str = "") -> None:
+        if media.path not in self.failed:
+            self.failed.append(media.path)
+        if self.order == ORDER_RANDOM:
+            if media.path not in self.working_state.showed:
+                self.working_state.showed.append(media.path)
+        # Sequential/reverse: next_candidate() already advanced last_file to
+        # this candidate, so the next selection naturally skips it.
+
+    def mark_succeeded(self, media: MediaFile,
+                       now: Optional[float] = None) -> SlideshowState:
+        self.success = media
+        self.working_state.source = self.original_state.source
+        self.working_state.order = self.original_state.order
+        self.working_state.last_file = media.path
+        self.working_state.last_change = int(
+            now if now is not None else time.time())
+        if media.path not in self.working_state.showed:
+            self.working_state.showed.append(media.path)
+        self.working_state.version = STATE_VERSION
+        return self.working_state
+
+
+# ---------------------------------------------------------------------------
+# Pure media validation and pool resolution
+# ---------------------------------------------------------------------------
+
+def _ensure_gi():
+    """Import Gio/GLib lazily so pure logic can be imported without GI."""
+    global Gio, GLib  # type: ignore[name-defined]
+    if "Gio" in globals() and "GLib" in globals():
+        return Gio, GLib  # type: ignore[return-value]
+    import gi  # type: ignore[import-not-found]
+    gi.require_version("Gio", "2.0")
+    from gi.repository import Gio as _Gio  # type: ignore[import-not-found]
+    from gi.repository import GLib as _GLib  # type: ignore[import-not-found]
+    Gio = _Gio
+    GLib = _GLib
+    return Gio, GLib
+
+
+def default_content_type(path: str) -> str:
+    """Return a validated GIO media content type for *path*.
+
+    ``Gio.File.query_info("standard::content-type")`` falls back to the file
+    extension when the content is unrecognized, so a text file named
+    ``fake.png`` would be reported as ``image/png``.  We therefore sniff the
+    contents with ``Gio.content_type_guess(None, data)`` (filename omitted),
+    which rejects misnamed files, and only use the filename-aware content
+    type to refine known video container types (Matroska, ASF, Ogg).
+    Returns an empty string when the file is not a recognized image/video.
+    """
+    try:
+        Gio, _GLib = _ensure_gi()
+        with open(path, "rb") as handle:
+            data = handle.read(4096)
+        guessed, _uncertain = Gio.content_type_guess(None, data)
+        guessed = (guessed or "").strip().lower()
+        if guessed.startswith("image/") or guessed.startswith("video/"):
+            return guessed
+        if guessed in VIDEO_CONTAINER_CONTENT_TYPES:
+            filename_type = ""
+            try:
+                info = Gio.File.new_for_path(path).query_info(
+                    "standard::content-type", Gio.FileQueryInfoFlags.NONE,
+                    None)
+                if info is not None:
+                    filename_type = (info.get_content_type() or "").strip().lower()
+            except Exception:
+                filename_type = ""
+            if filename_type.startswith("image/") \
+                    or filename_type.startswith("video/"):
+                return filename_type
+            return VIDEO_CONTAINER_CONTENT_TYPES[guessed]
+        return ""
+    except Exception as exc:  # GI errors, missing files, etc.
+        LOG.debug("content-type query failed for %s: %s", path, exc)
+        return ""
+
+
+def _has_supported_extension(path: str) -> bool:
+    basename = os.path.basename(path)
+    ext = os.path.splitext(basename)[1]
+    if not ext:
+        return False
+    return ext[1:].lower() in SUPPORTED_EXTENSIONS
+
+
+def _inspect_content(path: str, content_type_fn: Callable[[str], str]
+                     ) -> Optional[MediaFile]:
+    """Validate *path* by GIO content type and return a MediaFile."""
+    if not os.path.isfile(path) or not os.access(path, os.R_OK):
+        return None
+    content_type = (content_type_fn(path) or "").strip().lower()
+    if content_type.startswith("image/"):
+        kind = MEDIA_KIND_IMAGE
+    elif content_type.startswith("video/"):
+        kind = MEDIA_KIND_VIDEO
+    else:
+        LOG.debug("Rejecting %s: content type %r is not image/ or video/",
+                  path, content_type)
+        return None
+    canonical = os.path.realpath(path)
+    return MediaFile(path=canonical, kind=kind, content_type=content_type)
+
+
+def inspect_wallpaper_file(path: str, content_type_fn: Callable[[str], str]
+                           ) -> Optional[MediaFile]:
+    """Validate one candidate file and return a MediaFile.
+
+    The extension must be in the image/video allow lists and GIO's content
+    type must be ``image/*`` or ``video/*``.  Misnamed or invalid files are
+    rejected.
+    """
+    if not _has_supported_extension(path):
+        return None
+    return _inspect_content(path, content_type_fn)
+
+
+def _walk_wallpaper_dir(root: str) -> Tuple[List[str], Optional[str]]:
+    """Recursively collect extension-matching candidate files under *root*.
+
+    Returns (candidates, error_message).  Only the extension filter is
+    applied here; content-type validation happens later on canonical paths.
+    """
+    candidates: List[str] = []
+    if not os.path.isdir(root):
+        return candidates, "directory not found: %s" % root
+    errors: List[str] = []
+
+    def onerror(exc: OSError) -> None:  # pragma: no cover - filesystem error
+        errors.append(str(exc))
+
+    for dirpath, dirnames, filenames in os.walk(
+            root, onerror=onerror, followlinks=False):
+        dirnames.sort()
+        for filename in sorted(filenames):
+            full_path = os.path.join(dirpath, filename)
+            if _has_supported_extension(full_path):
+                candidates.append(full_path)
+    return candidates, ("; ".join(errors) if errors else None)
+
+
+def resolve_pool(settings: SlideshowSettings, config_dir: str,
+                 system_dirs: Optional[Sequence[str]] = None,
+                 custom_dir: Optional[str] = None,
+                 categories: Optional[Sequence[Category]] = None,
+                 folders: Optional[Sequence[str]] = None,
+                 content_type_fn: Optional[Callable[[str], str]] = None
+                 ) -> List[MediaFile]:
+    """Resolve the wallpaper pool for *settings*.
+
+    Returns MediaFile entries sorted by canonical path ascending.  Missing
+    paths / empty pools produce log warnings and an empty list; callers must
+    not switch in that case.
+    """
+    if system_dirs is None:
+        system_dirs = default_system_wallpaper_dirs()
+    elif isinstance(system_dirs, str):
+        system_dirs = (system_dirs,)
+    if custom_dir is None:
+        custom_dir = default_custom_wallpapers_dir()
+    if categories is None:
+        categories = load_categories(config_dir)
+    if folders is None:
+        folders = load_folders(config_dir)
+    if content_type_fn is None:
+        content_type_fn = default_content_type
+
+    source = parse_source(settings.source)
+    if source is None:
+        LOG.warning("Invalid wallpaper source %r; refusing to build a pool",
+                    settings.source)
+        return []
+
+    candidates: List[str] = []
+    missing: List[str] = []
+    warnings: List[str] = []
+
+    def add_dir(root: str, explicit: bool) -> None:
+        found, error = _walk_wallpaper_dir(root)
+        candidates.extend(found)
+        if error is not None:
+            missing.append(root)
+            if explicit:
+                warnings.append(error)
+
+    def add_category_path(path: str, category_name: str) -> None:
+        expanded = os.path.expanduser(path)
+        # Explicit single files are always allowed (even inside system or
+        # custom-wallpapers directories); only directory recursion is guarded
+        # against reserved directories.
+        if os.path.isfile(expanded):
+            if _has_supported_extension(expanded):
+                candidates.append(expanded)
+            return
+        if os.path.isdir(expanded):
+            if is_reserved_wallpaper_dir(expanded, custom_dir=custom_dir):
+                warnings.append(
+                    "category %r: skipping reserved directory: %s"
+                    % (category_name, path))
+                return
+            found, error = _walk_wallpaper_dir(expanded)
+            candidates.extend(found)
+            if error is not None:
+                warnings.append("category %r: %s" % (category_name, error))
+            return
+        warnings.append("category %r: path not found: %s"
+                        % (category_name, path))
+
+    def add_folder_source(folder: str) -> None:
+        expanded = os.path.expanduser(folder)
+        # Explicit single files are allowed even inside system/custom
+        # directories (only directory recursion is guarded).
+        if os.path.isfile(expanded):
+            if _has_supported_extension(expanded):
+                candidates.append(expanded)
+            return
+        if is_reserved_wallpaper_dir(expanded, custom_dir=custom_dir):
+            warnings.append("folder source: skipping reserved directory: %s"
+                            % folder)
+            return
+        if os.path.isdir(expanded):
+            add_dir(expanded, explicit=False)
+        else:
+            missing.append(folder)
+
+    if source == SOURCE_SYSTEM:
+        for root in system_dirs:
+            add_dir(root, explicit=True)
+    elif source == SOURCE_CUSTOM:
+        add_dir(custom_dir, explicit=True)
+    elif source.startswith(SOURCE_CATEGORY_PREFIX):
+        category_name = source[len(SOURCE_CATEGORY_PREFIX):]
+        category = next((item for item in categories
+                         if item.name == category_name), None)
+        if category is None:
+            warnings.append("category %r not found in %s"
+                            % (category_name,
+                               config_file(config_dir, CATEGORIES_FILENAME)))
+        elif not category.paths:
+            warnings.append("category %r has no paths" % category_name)
+        else:
+            for path in category.paths:
+                add_category_path(path, category_name)
+    elif source.startswith(SOURCE_DIR_PREFIX):
+        directory = os.path.expanduser(source[len(SOURCE_DIR_PREFIX):])
+        if not os.path.isabs(directory):
+            warnings.append("folder source is not an absolute path: %s"
+                            % directory)
+        elif is_reserved_wallpaper_dir(directory, custom_dir=custom_dir):
+            warnings.append("folder source is a reserved directory: %s"
+                            % directory)
+        elif not os.path.isdir(directory):
+            warnings.append("folder source not found: %s" % directory)
+        else:
+            add_dir(directory, explicit=True)
+    else:  # SOURCE_ALL
+        for root in system_dirs:
+            add_dir(root, explicit=False)
+        add_dir(custom_dir, explicit=False)
+        for category in categories:
+            for path in category.paths:
+                add_category_path(path, category.name)
+        for folder in folders:
+            add_folder_source(folder)
+
+    for warning in warnings:
+        _pool_warn("warn:%s:%s" % (source, warning),
+                   "source=%s: %s", source, warning)
+
+    canonical_paths: Set[str] = set()
+    for candidate in candidates:
+        if not os.path.isfile(candidate) or not os.access(candidate, os.R_OK):
+            LOG.debug("Skipping unreadable or missing candidate: %s", candidate)
+            continue
+        canonical_paths.add(os.path.realpath(candidate))
+
+    media: List[MediaFile] = []
+    for canonical in sorted(canonical_paths):
+        # Extension filtering happened when the candidates were collected
+        # (on the original path, so symlinks keep their extension); content
+        # validation uses the canonical target path.
+        item = _inspect_content(canonical, content_type_fn)
+        if item is not None:
+            media.append(item)
+
+    if not media:
+        details = ""
+        if missing:
+            details = "; missing paths: %s" % ", ".join(missing)
+        _pool_warn("empty:%s:%s" % (source, config_dir),
+                   "Wallpaper pool is empty for source=%s (config_dir=%s)%s",
+                   source, config_dir, details)
+    else:
+        images = sum(1 for item in media if item.kind == MEDIA_KIND_IMAGE)
+        videos = len(media) - images
+        LOG.debug("Resolved pool for source=%s: %d item(s) (%d image, %d video)%s",
+                  source, len(media), images, videos,
+                  ("; ignored missing paths: " + ", ".join(missing))
+                  if missing else "")
+    return media
+
+
+# ---------------------------------------------------------------------------
+# All-invalid fallback chain: default -> built-in wallpapers -> black PNG
+# ---------------------------------------------------------------------------
+
+def _png_chunk(kind: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(kind + data) & 0xFFFFFFFF
+    return (struct.pack(">I", len(data)) + kind + data
+            + struct.pack(">I", crc))
+
+
+def make_black_png_bytes(width: int = 1, height: int = 1) -> bytes:
+    """Build a small pure-black RGB PNG without external tools."""
+    width = max(1, int(width))
+    height = max(1, int(height))
+    scanline = b"\x00" + (b"\x00\x00\x00" * width)
+    raw = scanline * height
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n"
+            + _png_chunk(b"IHDR", ihdr)
+            + _png_chunk(b"IDAT", zlib.compress(raw, 9))
+            + _png_chunk(b"IEND", b""))
+
+
+def ensure_black_png(cache_dir: Optional[str] = None,
+                     content_type_fn: Optional[Callable[[str], str]] = None
+                     ) -> Optional[str]:
+    """Return the cached pure-black fallback PNG, regenerating it if needed.
+
+    The file lives in the GXDE cache directory (never in the user's wallpaper
+    library / custom-wallpapers) and is written atomically.
+    """
+    path = black_png_path(cache_dir)
+    checker = content_type_fn or default_content_type
+    expected = make_black_png_bytes()
+    try:
+        if os.path.isfile(path) and os.access(path, os.R_OK):
+            with open(path, "rb") as handle:
+                existing = handle.read()
+            existing_type = (checker(path) or "").strip().lower()
+            if existing == expected and existing_type.startswith("image/"):
+                return path
+        atomic_write_bytes(path, expected, 0o644)
+    except OSError as exc:
+        LOG.error("Failed to generate fallback black PNG %s: %s", path, exc)
+        return None
+    verified = (checker(path) or "").strip().lower()
+    if not verified.startswith("image/"):
+        LOG.error("Generated fallback black PNG %s is not recognized as an "
+                  "image (%r)", path, verified)
+        return None
+    LOG.debug("Generated fallback black PNG: %s", path)
+    return path
+
+
+def _fallback_image(path: str, content_type_fn: Callable[[str], str]
+                    ) -> Optional[MediaFile]:
+    item = inspect_wallpaper_file(path, content_type_fn)
+    if item is not None and item.kind == MEDIA_KIND_IMAGE:
+        return item
+    return None
+
+
+def collect_fallback_candidates(
+        default_paths: Optional[Sequence[str]] = None,
+        builtin_dirs: Optional[Sequence[str]] = None,
+        content_type_fn: Optional[Callable[[str], str]] = None,
+        exclude_paths: Optional[Sequence[str]] = None) -> List[MediaFile]:
+    """Build the ordered fallback list: default wallpapers, then built-ins.
+
+    * Default wallpapers are tried in the configured order (default_background,
+      then the compatible desktop.jpg) when they are valid images.
+    * Built-in directories are enumerated recursively, filtered to valid
+      images only, deduplicated by canonical path and sorted ascending so the
+      scheduler can apply them one by one.
+    * Paths in *exclude_paths* (already failed in the current round) are not
+      retried immediately.
+    """
+    if default_paths is None:
+        default_paths = default_fallback_paths()
+    elif isinstance(default_paths, str):
+        default_paths = (default_paths,)
+    if builtin_dirs is None:
+        builtin_dirs = default_builtin_wallpaper_dirs()
+    elif isinstance(builtin_dirs, str):
+        builtin_dirs = (builtin_dirs,)
+    checker = content_type_fn or default_content_type
+    excluded = {os.path.realpath(path) for path in (exclude_paths or [])}
+    seen: Set[str] = set()
+    result: List[MediaFile] = []
+
+    for raw in default_paths:
+        if not raw:
+            continue
+        path = os.path.abspath(os.path.expanduser(raw))
+        canonical = (os.path.realpath(path) if os.path.isfile(path)
+                     else os.path.normpath(path))
+        if canonical in seen or canonical in excluded:
+            continue
+        seen.add(canonical)
+        item = _fallback_image(path, checker)
+        if item is not None and item.path not in excluded:
+            result.append(item)
+        else:
+            LOG.debug("Fallback default wallpaper missing or invalid: %s",
+                      path)
+
+    builtin_map: Dict[str, str] = {}
+    for directory in builtin_dirs:
+        if not directory:
+            continue
+        root = os.path.abspath(os.path.expanduser(directory))
+        candidates, _error = _walk_wallpaper_dir(root)
+        for path in candidates:
+            ext = os.path.splitext(path)[1]
+            if not ext or ext[1:].lower() not in IMAGE_EXTENSIONS:
+                continue
+            canonical = os.path.realpath(path)
+            if canonical in excluded or canonical in seen:
+                continue
+            builtin_map.setdefault(canonical, path)
+    for canonical in sorted(builtin_map):
+        path = builtin_map[canonical]
+        item = _fallback_image(path, checker)
+        if item is not None and item.path not in excluded:
+            result.append(item)
+        else:
+            LOG.debug("Skipping invalid built-in fallback wallpaper: %s", path)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Manual wallpaper original-source marker + auto-add (scheme A)
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class AutoAddResult:
+    status: str
+    path: Optional[str] = None
+    message: str = ""
+
+
+def file_md5(path: str) -> Optional[str]:
+    """Return the MD5 hex digest of *path*, or None when unreadable."""
+    try:
+        digest = hashlib.md5()
+        with open(path, "rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError as exc:
+        LOG.debug("Failed to compute MD5 for %s: %s", path, exc)
+        return None
+
+
+def media_kind_of_file(path: Optional[str],
+                       content_type_fn: Optional[Callable[[str], str]] = None
+                       ) -> Optional[str]:
+    """Return 'image'/'video' for a readable media file, else None."""
+    if not path or not os.path.isfile(path) or not os.access(path, os.R_OK):
+        return None
+    checker = content_type_fn or default_content_type
+    try:
+        content_type = (checker(path) or "").strip().lower()
+    except Exception:
+        return None
+    if content_type.startswith("image/"):
+        return MEDIA_KIND_IMAGE
+    if content_type.startswith("video/"):
+        return MEDIA_KIND_VIDEO
+    return None
+
+
+def read_manual_source_markers(marker_paths: Sequence[str]
+                               ) -> List[Dict[str, Any]]:
+    """Read valid lastWallpaperSource.json markers, newest first."""
+    markers: List[Dict[str, Any]] = []
+    for raw_path in marker_paths:
+        if not raw_path:
+            continue
+        path = os.path.abspath(os.path.expanduser(str(raw_path)))
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                raw = json.load(handle)
+            mtime = os.path.getmtime(path)
+        except FileNotFoundError:
+            LOG.debug("Manual wallpaper source marker not found: %s", path)
+            continue
+        except (OSError, ValueError) as exc:
+            LOG.warning("Failed to read manual wallpaper source marker %s: %s",
+                        path, exc)
+            continue
+        if not isinstance(raw, dict):
+            LOG.warning("Ignoring manual wallpaper source marker %s: root is "
+                        "not a JSON object", path)
+            continue
+        version = raw.get("version")
+        if not isinstance(version, int) or isinstance(version, bool) \
+                or version != 1:
+            LOG.warning("Ignoring manual wallpaper source marker %s: "
+                        "unsupported version %r", path, version)
+            continue
+        marker_path = raw.get("path")
+        if not isinstance(marker_path, str) \
+                or not marker_path.strip() \
+                or not os.path.isabs(marker_path.strip()):
+            LOG.warning("Ignoring manual wallpaper source marker %s: invalid "
+                        "path %r", path, marker_path)
+            continue
+        kind = raw.get("kind")
+        if kind not in (MEDIA_KIND_IMAGE, MEDIA_KIND_VIDEO):
+            LOG.warning("Ignoring manual wallpaper source marker %s: invalid "
+                        "kind %r", path, kind)
+            continue
+        updated = raw.get("updated", 0)
+        if isinstance(updated, bool) or not isinstance(updated, (int, float)):
+            LOG.warning("Ignoring manual wallpaper source marker %s: invalid "
+                        "updated %r", path, updated)
+            continue
+        markers.append({
+            "path": marker_path.strip(),
+            "kind": kind,
+            "updated": float(updated),
+            "_mtime": mtime,
+            "_marker_file": path,
+        })
+    markers.sort(key=lambda item: (item["updated"], item["_mtime"]),
+                 reverse=True)
+    return markers
+
+
+def _marker_matches_current(marker: Dict[str, Any], current_path: str,
+                            current_kind: str,
+                            content_type_fn: Callable[[str], str]) -> bool:
+    if marker.get("kind") != current_kind:
+        return False
+    marker_path = os.path.abspath(os.path.expanduser(str(marker.get("path"))))
+    if media_kind_of_file(marker_path, content_type_fn) != current_kind:
+        return False
+    try:
+        marker_canonical = os.path.realpath(marker_path)
+        current_canonical = os.path.realpath(current_path)
+        if marker_canonical == current_canonical:
+            return True
+        if os.path.getsize(marker_path) != os.path.getsize(current_path):
+            return False
+    except OSError:
+        return False
+    marker_md5 = file_md5(marker_path)
+    current_md5 = file_md5(current_path)
+    return marker_md5 is not None and marker_md5 == current_md5
+
+
+def select_original_manual_source(
+        current_path: Optional[str], markers: Sequence[Dict[str, Any]],
+        content_type_fn: Optional[Callable[[str], str]] = None
+        ) -> Tuple[str, str]:
+    """Choose the original manual wallpaper path from marker else current.
+
+    Returns ``(path, origin)`` where origin is ``marker`` or ``current``.
+    A marker is adopted only when its path exists, is readable, matches the
+    current media kind, and its content matches the current manual wallpaper
+    (same canonical path or same size+MD5).  Otherwise the current path is
+    used and a warning is logged when markers were present.
+    """
+    if not current_path:
+        return "", "current"
+    checker = content_type_fn or default_content_type
+    current_abs = os.path.abspath(os.path.expanduser(current_path))
+    current_kind = media_kind_of_file(current_abs, checker)
+    if current_kind is not None:
+        for marker in markers:
+            if _marker_matches_current(marker, current_abs, current_kind,
+                                       checker):
+                marker_path = os.path.abspath(os.path.expanduser(
+                    str(marker.get("path"))))
+                return marker_path, "marker"
+    if markers:
+        LOG.warning("Manual wallpaper source marker does not match current "
+                    "wallpaper %s; falling back to current path", current_abs)
+    return current_abs, "current"
+
+
+def _entry_local_path(value: Any) -> Optional[str]:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    local = file_uri_to_path(text)
+    if local is None:
+        local = os.path.expanduser(text)
+        if not os.path.isabs(local):
+            local = os.path.abspath(local)
+    return local
+
+
+def auto_add_to_category(config_dir: str, category_name: str,
+                         original_path: str,
+                         content_type_fn: Optional[Callable[[str], str]] = None,
+                         pool_paths: Sequence[str] = ()) -> AutoAddResult:
+    """Add the original manual wallpaper path to category:<name>.
+
+    Writes categories.json atomically, preserving version, other categories
+    and extra fields.  Dedup rules:
+      * category already contains the same file path or a directory covering
+        the canonical path -> already_in_pool;
+      * an existing category/pool file with the same filename+size+MD5 ->
+        exists (reuse it, no duplicate entry);
+      * same filename but different content -> keep both (append original);
+      * different filename -> append original.
+    """
+    categories_path = config_file(config_dir, CATEGORIES_FILENAME)
+    try:
+        with open(categories_path, "r", encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except FileNotFoundError:
+        return AutoAddResult("failed", None,
+                             "categories.json not found: %s"
+                             % categories_path)
+    except (OSError, ValueError) as exc:
+        return AutoAddResult("failed", None,
+                             "cannot read categories.json: %s" % exc)
+    if not isinstance(raw, dict) or not isinstance(raw.get("categories"),
+                                                   list):
+        return AutoAddResult("failed", None,
+                             "categories.json has invalid structure")
+    target_name = category_name.strip()
+    category = None
+    for item in raw["categories"]:
+        if isinstance(item, dict) and isinstance(item.get("name"), str) \
+                and item["name"].strip() == target_name:
+            category = item
+            break
+    if category is None:
+        return AutoAddResult("failed", None,
+                             "category %r not found in categories.json"
+                             % category_name)
+
+    original = (os.path.abspath(os.path.expanduser(original_path))
+                if original_path else "")
+    checker = content_type_fn or default_content_type
+    if not original or media_kind_of_file(original, checker) is None:
+        return AutoAddResult("failed", None,
+                             "original wallpaper is missing or not a valid "
+                             "image/video: %s" % original_path)
+    original_canonical = os.path.realpath(original)
+    try:
+        original_size = os.path.getsize(original)
+    except OSError as exc:
+        return AutoAddResult("failed", None,
+                             "cannot stat original wallpaper %s: %s"
+                             % (original, exc))
+    original_md5_cache: List[Optional[str]] = [None]
+
+    def source_md5() -> Optional[str]:
+        if original_md5_cache[0] is None:
+            original_md5_cache[0] = file_md5(original)
+        return original_md5_cache[0]
+
+    paths_raw = category.get("paths")
+    entries = list(paths_raw) if isinstance(paths_raw, list) else []
+    existing_files: List[str] = []
+    for entry in entries:
+        local = _entry_local_path(entry)
+        if not local:
+            continue
+        if os.path.isfile(local):
+            if os.path.realpath(local) == original_canonical:
+                return AutoAddResult(
+                    "exists", original_canonical,
+                    "category %r already contains this path: %s"
+                    % (category_name, local))
+            existing_files.append(local)
+        elif os.path.isdir(local):
+            dir_canonical = os.path.realpath(local)
+            if original_canonical == dir_canonical \
+                    or original_canonical.startswith(dir_canonical + os.sep):
+                return AutoAddResult(
+                    "already_in_pool", original_canonical,
+                    "category %r directory %s already contains the file"
+                    % (category_name, local))
+            for dirpath, dirnames, filenames in os.walk(
+                    local, followlinks=False):
+                dirnames.sort()
+                for filename in filenames:
+                    file_path = os.path.join(dirpath, filename)
+                    if os.path.isfile(file_path):
+                        existing_files.append(file_path)
+
+    pool_canonical = set()
+    for pool_path in pool_paths:
+        if not pool_path:
+            continue
+        try:
+            canonical = os.path.realpath(pool_path)
+        except OSError:
+            continue
+        pool_canonical.add(canonical)
+        if os.path.isfile(pool_path):
+            existing_files.append(pool_path)
+    if original_canonical in pool_canonical:
+        return AutoAddResult("already_in_pool", original_canonical,
+                             "file is already in the current pool")
+
+    seen = set()
+    for candidate in existing_files:
+        try:
+            candidate_canonical = os.path.realpath(candidate)
+        except OSError:
+            continue
+        if candidate_canonical in seen:
+            continue
+        seen.add(candidate_canonical)
+        if os.path.basename(candidate) != os.path.basename(original):
+            continue
+        try:
+            if os.path.getsize(candidate) != original_size:
+                continue
+        except OSError:
+            continue
+        if file_md5(candidate) == source_md5():
+            return AutoAddResult(
+                "exists", candidate_canonical,
+                "same filename+size+MD5 already present in category %r: %s"
+                % (category_name, candidate))
+
+    new_entries = list(entries) if isinstance(paths_raw, list) else []
+    if original not in new_entries:
+        new_entries.append(original)
+    category["paths"] = new_entries
+    try:
+        atomic_write(categories_path,
+                     json.dumps(raw, ensure_ascii=False, indent=2) + "\n")
+    except OSError as exc:
+        return AutoAddResult("failed", None,
+                             "failed to write categories.json: %s" % exc)
+    return AutoAddResult(
+        "added", original_canonical,
+        "added original path to category %r: %s"
+        % (category_name, original))
+
+
+def _copy_file_exclusive(source_path: str, destination_path: str) -> None:
+    """Copy *source_path* to a new file without ever overwriting it."""
+    with open(source_path, "rb") as source:
+        fd = os.open(destination_path,
+                     os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        try:
+            with os.fdopen(fd, "wb") as destination:
+                shutil.copyfileobj(source, destination, 1024 * 1024)
+                destination.flush()
+                os.fsync(destination.fileno())
+        except BaseException:
+            try:
+                os.unlink(destination_path)
+            except OSError:
+                pass
+            raise
+
+
+def _path_in_custom_library(path_abs: str, path_canonical: str,
+                            library_dirs: Sequence[str]) -> bool:
+    normalized_abs = os.path.normpath(os.path.abspath(path_abs))
+    for library in library_dirs:
+        if not library:
+            continue
+        library_abs = os.path.normpath(os.path.abspath(
+            os.path.expanduser(library)))
+        library_canonical = os.path.realpath(library_abs)
+        if (_path_inside_or_equal(normalized_abs, library_abs)
+                or _path_inside_or_equal(path_canonical,
+                                         library_canonical)):
+            return True
+    return False
+
+
+def _existing_files_by_name(folder: str) -> Dict[str, List[str]]:
+    by_name: Dict[str, List[str]] = {}
+    for dirpath, dirnames, filenames in os.walk(folder, followlinks=False):
+        dirnames.sort()
+        for filename in sorted(filenames):
+            by_name.setdefault(filename, []).append(
+                os.path.join(dirpath, filename))
+    return by_name
+
+
+def auto_add_to_folder(target_folder: str, original_path: str,
+                       content_type_fn: Optional[Callable[[str], str]] = None,
+                       custom_library_dirs: Sequence[str] = (),
+                       size_limit: int = AUTO_ADD_SIZE_LIMIT_BYTES
+                       ) -> AutoAddResult:
+    """Put the manual wallpaper into dir:<folder> source.
+
+    * already inside the folder (including subdirectories) -> no-op;
+    * < size_limit: copy self-contained;
+    * >= size_limit: create a symlink pointing at the original file (never to
+      the custom-wallpapers cache);
+    * name conflicts get `` (N)`` suffixes; same filename+size+MD5 reuses the
+      existing file; existing files are never overwritten.
+    """
+    folder = os.path.abspath(os.path.expanduser(target_folder))
+    if not os.path.isdir(folder):
+        return AutoAddResult("failed", None,
+                             "target folder does not exist: %s" % folder)
+    original = (os.path.abspath(os.path.expanduser(original_path))
+                if original_path else "")
+    if not original or not os.path.isfile(original) \
+            or not os.access(original, os.R_OK):
+        return AutoAddResult("failed", None,
+                             "original wallpaper is missing or unreadable: %s"
+                             % original_path)
+    checker = content_type_fn or default_content_type
+    if media_kind_of_file(original, checker) is None:
+        return AutoAddResult("failed", None,
+                             "original wallpaper is not a valid image/video: %s"
+                             % original)
+    original_canonical = os.path.realpath(original)
+    folder_canonical = os.path.realpath(folder)
+    if (_path_inside_or_equal(os.path.normpath(original),
+                              os.path.normpath(folder))
+            or _path_inside_or_equal(original_canonical, folder_canonical)):
+        return AutoAddResult(
+            "already_in_pool", original_canonical,
+            "manual wallpaper is already inside folder source: %s" % folder)
+    try:
+        original_size = os.path.getsize(original)
+    except OSError as exc:
+        return AutoAddResult("failed", None,
+                             "cannot stat original wallpaper %s: %s"
+                             % (original, exc))
+    original_md5_cache: List[Optional[str]] = [None]
+
+    def source_md5() -> Optional[str]:
+        if original_md5_cache[0] is None:
+            original_md5_cache[0] = file_md5(original)
+        return original_md5_cache[0]
+
+    src_basename = os.path.basename(original) or "wallpaper"
+    stem, ext = os.path.splitext(src_basename)
+    existing_by_name = _existing_files_by_name(folder)
+
+    def duplicate_for_name(name: str) -> Optional[str]:
+        for existing in existing_by_name.get(name, []):
+            if not os.path.isfile(existing):
+                continue
+            try:
+                if os.path.getsize(existing) != original_size:
+                    continue
+            except OSError:
+                continue
+            if file_md5(existing) == source_md5():
+                return existing
+        return None
+
+    candidate_name = src_basename
+    suffix = 0
+    while True:
+        duplicate = duplicate_for_name(candidate_name)
+        if duplicate is not None:
+            return AutoAddResult(
+                "exists", os.path.realpath(duplicate),
+                "same filename+size+MD5 already exists in folder: %s"
+                % duplicate)
+        target_path = os.path.join(folder, candidate_name)
+        if candidate_name not in existing_by_name \
+                and not os.path.lexists(target_path):
+            break
+        suffix += 1
+        if suffix > 10000:
+            return AutoAddResult("failed", None,
+                                 "could not find a free filename in %s"
+                                 % folder)
+        candidate_name = "%s (%d)%s" % (stem, suffix, ext)
+
+    in_library = _path_in_custom_library(
+        original, original_canonical, custom_library_dirs)
+    if original_size >= int(size_limit):
+        if in_library:
+            return AutoAddResult(
+                "skipped", None,
+                "refusing to symlink custom-wallpapers cache file "
+                "(>= %d bytes): %s" % (int(size_limit), original))
+        try:
+            # Point at the resolved original file, never at a cache copy or a
+            # symlink chain that could later be repointed by the user.
+            os.symlink(original_canonical, target_path)
+        except FileExistsError:
+            return AutoAddResult(
+                "failed", None,
+                "target appeared while creating symlink: %s" % target_path)
+        except OSError as exc:
+            return AutoAddResult(
+                "failed", None,
+                "failed to symlink %s -> %s: %s"
+                % (target_path, original, exc))
+        return AutoAddResult(
+            "added", os.path.realpath(target_path),
+            "symlinked manual wallpaper (>= %d bytes) %s -> %s"
+            % (int(size_limit), target_path, original_canonical))
+
+    try:
+        _copy_file_exclusive(original, target_path)
+    except FileExistsError:
+        return AutoAddResult(
+            "failed", None,
+            "target appeared while copying: %s" % target_path)
+    except OSError as exc:
+        return AutoAddResult(
+            "failed", None,
+            "failed to copy manual wallpaper to %s: %s"
+            % (target_path, exc))
+    return AutoAddResult(
+        "added", os.path.realpath(target_path),
+        "copied manual wallpaper (< %d bytes) %s -> %s"
+        % (int(size_limit), original, target_path))
+
+
+# ---------------------------------------------------------------------------
+# Pure-ish engine: settings + state + pool + selection (no GLib/D-Bus)
+# ---------------------------------------------------------------------------
+
+class SlideshowEngine:
+    """Configuration/state/selection engine independent of GLib and D-Bus."""
+
+    def __init__(self, config_dir: str,
+                 system_dirs: Optional[Sequence[str]] = None,
+                 custom_dir: Optional[str] = None,
+                 content_type_fn: Optional[Callable[[str], str]] = None,
+                 rng: Any = None) -> None:
+        self.config_dir = os.path.abspath(os.path.expanduser(config_dir))
+        if system_dirs is None:
+            self.system_dirs = default_system_wallpaper_dirs()
+        elif isinstance(system_dirs, str):
+            self.system_dirs = (system_dirs,)
+        else:
+            self.system_dirs = tuple(system_dirs)
+        self.custom_dir = (
+            os.path.abspath(os.path.expanduser(custom_dir))
+            if custom_dir is not None else default_custom_wallpapers_dir())
+        self.content_type_fn = content_type_fn or default_content_type
+        self.rng = rng if rng is not None else random.Random()
+        self.settings = SlideshowSettings()
+        self.state = SlideshowState()
+        self.started = False
+        # Incremented whenever the configured source/order resets the state.
+        # An in-flight SelectionRound captures this so a switch that finishes
+        # after a configuration change does not overwrite the reset state.
+        self.epoch = 0
+
+    def start(self) -> SlideshowSettings:
+        self.settings = load_slideshow_settings(self.config_dir)
+        self.state, reset_needed = load_state(self.config_dir, self.settings)
+        if reset_needed:
+            save_state(self.config_dir, self.state)
+            self.epoch += 1
+        self.started = True
+        LOG.info("Slideshow engine started: config_dir=%s source=%s order=%s",
+                 self.config_dir, self.settings.source, self.settings.order)
+        return self.settings
+
+    def reload(self) -> ReloadResult:
+        """Re-read slideshow.json and reset state when source/order changed.
+
+        categories.json/folders.json are read on every build_pool(), so
+        changes there take effect on the next switch without touching state.
+        """
+        old = self.settings
+        new = load_slideshow_settings(self.config_dir)
+        settings_changed = new != old
+        source_changed = new.source != old.source
+        order_changed = new.order != old.order
+        state_reset = False
+        self.settings = new
+        if settings_changed or self.state.source != new.source \
+                or self.state.order != new.order:
+            self.state.source = new.source
+            self.state.order = new.order
+            self.state.last_file = ""
+            self.state.showed = []
+            self.state.version = STATE_VERSION
+            state_reset = True
+            self.epoch += 1
+            save_state(self.config_dir, self.state)
+        return ReloadResult(
+            settings=new,
+            previous_source=old.source,
+            previous_order=old.order,
+            settings_changed=settings_changed,
+            source_changed=source_changed,
+            order_changed=order_changed,
+            state_reset=state_reset,
+        )
+
+    def build_pool(self) -> List[MediaFile]:
+        return resolve_pool(
+            self.settings,
+            self.config_dir,
+            system_dirs=self.system_dirs,
+            custom_dir=self.custom_dir,
+            content_type_fn=self.content_type_fn,
+        )
+
+    def _sync_state_with_settings(self) -> bool:
+        if (self.state.source == self.settings.source
+                and self.state.order == self.settings.order):
+            return False
+        self.state.source = self.settings.source
+        self.state.order = self.settings.order
+        self.state.last_file = ""
+        self.state.showed = []
+        self.state.version = STATE_VERSION
+        self.epoch += 1
+        save_state(self.config_dir, self.state)
+        return True
+
+    def begin_round(self) -> Optional[SelectionRound]:
+        """Resolve the pool and start a bounded selection round.
+
+        Returns None (without touching state) when the pool is empty.
+        """
+        self._sync_state_with_settings()
+        pool = self.build_pool()
+        if not pool:
+            return None
+        return SelectionRound(pool, self.settings.order, self.state,
+                              rng=self.rng, epoch=self.epoch)
+
+    def commit_round(self, selection_round: SelectionRound,
+                     now: Optional[float] = None) -> bool:
+        """Persist a successful round's working state.
+
+        Fails without writing state when the round is stale (configuration
+        changed while the switch was in flight).
+        """
+        media = selection_round.success
+        if media is None:
+            return False
+        if selection_round.epoch != self.epoch:
+            LOG.warning("Configuration changed during wallpaper switch; "
+                        "keeping reset state instead of recording %s",
+                        media.path)
+            return False
+        if now is not None:
+            selection_round.working_state.last_change = int(now)
+        self.state = selection_round.working_state
+        save_state(self.config_dir, self.state)
+        return True
+
+    def next_media(self, rng: Any = None,
+                   now: Optional[float] = None) -> Optional[MediaFile]:
+        """Select and persist the next candidate without applying it.
+
+        This is the synchronous, failure-free convenience path used by tests
+        and simple callers; the runtime daemon uses begin_round()/commit_round()
+        to handle asynchronous apply failures and candidate fallback.
+        """
+        self._sync_state_with_settings()
+        pool = self.build_pool()
+        if not pool:
+            return None
+        selection_round = SelectionRound(
+            pool, self.settings.order, self.state,
+            rng=rng if rng is not None else self.rng, epoch=self.epoch)
+        selected = selection_round.next_candidate()
+        if selected is None:
+            return None
+        selection_round.mark_succeeded(selected, now=now)
+        self.commit_round(selection_round, now=now)
+        LOG.info("Selected wallpaper: source=%s order=%s type=%s file=%s",
+                self.settings.source, self.settings.order,
+                selected.kind, selected.path)
+        return selected
+
+    def note_manual_wallpaper(self, path: str) -> bool:
+        """Record an externally (manually) applied wallpaper in playlist state.
+
+        Only paths that are currently in the resolved pool update state:
+        sequential/reverse set ``last_file`` to the manual wallpaper; random
+        additionally records it in ``showed`` so the next random pick does not
+        immediately repeat it.  ``last_file`` is also updated for random so
+        the state reflects the currently displayed wallpaper.  Returns True
+        when state was updated and persisted, False when the path is not in
+        the pool (timer reset is handled by the caller either way).
+        """
+        self._sync_state_with_settings()
+        pool_paths = {item.path for item in self.build_pool()}
+        canonical = os.path.realpath(path) if os.path.isfile(path) \
+            else os.path.normpath(path)
+        if canonical not in pool_paths:
+            return False
+        if self.settings.order == ORDER_RANDOM:
+            if canonical not in self.state.showed:
+                self.state.showed.append(canonical)
+        self.state.last_file = canonical
+        self.state.version = STATE_VERSION
+        # Protect any in-flight selection round from overwriting this manual
+        # state with a stale result.
+        self.epoch += 1
+        save_state(self.config_dir, self.state)
+        return True
+
+
+# ---------------------------------------------------------------------------
+# GSettings policy sources
+# ---------------------------------------------------------------------------
+
+class SchemaUnavailableError(RuntimeError):
+    pass
+
+
+class StaticPolicySource:
+    """Policy source for tests / GXDE_WALLPAPER_SLIDESHOW_POLICY override."""
+
+    def __init__(self, raw: str) -> None:
+        self._raw = raw
+
+    def get_policy(self) -> str:
+        return self._raw
+
+    def connect_changed(self, callback: Callable[[str], None]) -> int:
+        return 0
+
+    def disconnect_changed(self, handler_id: int) -> None:
+        return None
+
+
+class GSettingsPolicySource:
+    """Reads and watches com.deepin.dde.appearance wallpaper-slideshow."""
+
+    def __init__(self) -> None:
+        Gio, _GLib = _ensure_gi()
+        source = Gio.SettingsSchemaSource.get_default()
+        schema = source.lookup(SCHEMA_ID, True) if source is not None else None
+        if schema is None:
+            raise SchemaUnavailableError(
+                "GSettings schema %r is not installed" % SCHEMA_ID)
+        if schema.get_key(SCHEMA_KEY_WALLPAPER_SLIDESHOW) is None:
+            raise SchemaUnavailableError(
+                "GSettings schema %r has no key %r"
+                % (SCHEMA_ID, SCHEMA_KEY_WALLPAPER_SLIDESHOW))
+        self._settings = Gio.Settings.new_full(schema, None, None)
+        self._handler_id = 0
+
+    def get_policy(self) -> str:
+        try:
+            return self._settings.get_string(SCHEMA_KEY_WALLPAPER_SLIDESHOW)
+        except Exception as exc:
+            LOG.warning("Failed to read GSettings %s %s: %s",
+                        SCHEMA_ID, SCHEMA_KEY_WALLPAPER_SLIDESHOW, exc)
+            return ""
+
+    def connect_changed(self, callback: Callable[[str], None]) -> int:
+        def on_changed(settings, _key):  # noqa: ANN001 - GI callback
+            try:
+                callback(settings.get_string(SCHEMA_KEY_WALLPAPER_SLIDESHOW))
+            except Exception as exc:
+                LOG.warning("Failed to read changed GSettings policy: %s", exc)
+
+        self._handler_id = self._settings.connect(
+            "changed::" + SCHEMA_KEY_WALLPAPER_SLIDESHOW, on_changed)
+        return self._handler_id
+
+    def disconnect_changed(self, handler_id: int) -> None:
+        if handler_id:
+            try:
+                self._settings.disconnect(handler_id)
+            except Exception as exc:
+                LOG.debug("Failed to disconnect GSettings handler: %s", exc)
+            self._handler_id = 0
+
+
+def create_policy_source() -> Any:
+    """Create the policy source, honouring the test override env variable."""
+    if "GXDE_WALLPAPER_SLIDESHOW_POLICY" in os.environ:
+        raw = os.environ.get("GXDE_WALLPAPER_SLIDESHOW_POLICY", "")
+        LOG.warning(
+            "Using policy override from GXDE_WALLPAPER_SLIDESHOW_POLICY=%r; "
+            "GSettings is ignored", raw)
+        return StaticPolicySource(raw)
+    return GSettingsPolicySource()
+
+
+def open_appearance_settings() -> Any:
+    """Open com.deepin.dde.appearance GSettings for manual wallpaper watching.
+
+    Returns None (without aborting the process) when the schema/key is not
+    installed, so the plugin can still watch dynamicWallpaper and run.
+    """
+    try:
+        Gio, _GLib = _ensure_gi()
+        source = Gio.SettingsSchemaSource.get_default()
+        schema = source.lookup(SCHEMA_ID, True) if source is not None else None
+        if schema is None:
+            LOG.info("GSettings schema %r unavailable; manual static wallpaper "
+                     "detection is disabled", SCHEMA_ID)
+            return None
+        if schema.get_key(SCHEMA_KEY_BACKGROUND_URIS) is None:
+            LOG.info("GSettings key %s %s unavailable; manual static wallpaper "
+                     "detection is disabled", SCHEMA_ID,
+                     SCHEMA_KEY_BACKGROUND_URIS)
+            return None
+        return Gio.Settings.new_full(schema, None, None)
+    except Exception as exc:
+        LOG.warning("Failed to open GSettings %s: %s", SCHEMA_ID, exc)
+        return None
+
+
+# ---------------------------------------------------------------------------
+# D-Bus switching
+# ---------------------------------------------------------------------------
+
+class GioDBusCaller:
+    """Thin asynchronous session-bus caller around Gio.DBusConnection."""
+
+    def __init__(self, bus: Any = None) -> None:
+        self._bus = bus
+        self._cancellable = None
+
+    def _get_bus(self):
+        if self._bus is None:
+            Gio, _GLib = _ensure_gi()
+            self._bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        return self._bus
+
+    def call(self, service: str, path: str, interface: str, method: str,
+             signature: str, values: Tuple[Any, ...], timeout_ms: int,
+             callback: Callable[[bool, Optional[str], Any], None]) -> None:
+        Gio, GLib = _ensure_gi()
+        try:
+            bus = self._get_bus()
+        except Exception as exc:
+            message = "session bus unavailable: %s" % (
+                getattr(exc, "message", exc))
+
+            def deliver_error() -> bool:
+                callback(False, message, None)
+                return False
+
+            GLib.idle_add(deliver_error)
+            return
+
+        cancellable = Gio.Cancellable()
+        self._cancellable = cancellable
+        parameters = GLib.Variant(signature, values)
+
+        def on_reply(connection, result, _user_data):  # noqa: ANN001
+            try:
+                reply = connection.call_finish(result)
+            except Exception as exc:
+                callback(False, getattr(exc, "message", str(exc)), None)
+                return
+            callback(True, None, reply)
+
+        try:
+            bus.call(
+                service, path, interface, method, parameters,
+                None, Gio.DBusCallFlags.NONE, timeout_ms,
+                cancellable, on_reply, None)
+        except Exception as exc:
+            message = "D-Bus call failed to start: %s" % (
+                getattr(exc, "message", exc))
+
+            def deliver_start_error() -> bool:
+                callback(False, message, None)
+                return False
+
+            GLib.idle_add(deliver_start_error)
+
+    def cancel_pending(self) -> None:
+        cancellable = self._cancellable
+        self._cancellable = None
+        if cancellable is not None:
+            try:
+                cancellable.cancel()
+            except Exception:
+                pass
+
+
+def path_to_file_uri(path: str) -> str:
+    absolute = os.path.abspath(path)
+    return Path(absolute).as_uri()
+
+
+def _variant_to_bool(reply: Any) -> Optional[bool]:
+    """Extract the boolean result of a desktop panel reply.
+
+    Used for SetWallpaperTransient / SetDynamicWallpaperTransient and the
+    legacy SetDynamicWallpaper.  Returns None if the reply is
+    void/unrecognized (treated as success by the caller), otherwise the
+    boolean value reported by the desktop panel.
+    """
+    if reply is None:
+        return None
+    try:
+        value = reply.unpack()
+    except Exception:
+        return None
+    if isinstance(value, tuple):
+        if len(value) == 0:
+            return None
+        if len(value) == 1:
+            value = value[0]
+    if isinstance(value, bool):
+        return value
+    return None
+
+
+class WallpaperSwitcher:
+    """Applies static images and dynamic videos through the desktop D-Bus APIs.
+
+    Static image:
+      1. stop any playing video: ``SetDynamicWallpaperTransient("")``, or
+         ``SetDynamicWallpaper("")`` when the transient method is unavailable;
+      2. desktop panel ``SetWallpaperTransient(path)`` (no copy into
+         custom-wallpapers);
+      3. only if the transient panel call fails / the method does not exist,
+         fall back to deepin-daemon
+         ``Appearance.Set("background", file_uri)``;
+      4. if that D-Bus call also fails, write GSettings ``background-uris[0]``
+         preserving other workspaces.
+
+    Video:
+      1. validate the file is still readable and GIO reports video/*;
+      2. desktop panel ``SetDynamicWallpaperTransient(path)``;
+      3. if that fails / the method does not exist, fall back to
+         ``SetDynamicWallpaper(path)`` (older panels copy the video into
+         custom-wallpapers; this is logged as a warning).
+    """
+
+    def __init__(self, caller: Any = None, appearance_settings: Any = None,
+                 content_type_fn: Optional[Callable[[str], str]] = None,
+                 dry_run: bool = False,
+                 appearance_timeout_ms: int = APPEARANCE_TIMEOUT_MS,
+                 stop_video_timeout_ms: int = DESKTOP_STOP_TIMEOUT_MS,
+                 transient_timeout_ms: int = DESKTOP_TRANSIENT_TIMEOUT_MS,
+                 legacy_video_timeout_ms: int =
+                 DESKTOP_LEGACY_VIDEO_TIMEOUT_MS) -> None:
+        self._caller = caller if caller is not None else GioDBusCaller()
+        self._appearance_settings = appearance_settings
+        self._settings_unavailable = False
+        self.content_type_fn = content_type_fn or default_content_type
+        self.dry_run = dry_run
+        self.appearance_timeout_ms = appearance_timeout_ms
+        self.stop_video_timeout_ms = stop_video_timeout_ms
+        self.transient_timeout_ms = transient_timeout_ms
+        self.legacy_video_timeout_ms = legacy_video_timeout_ms
+
+    # -- public API --------------------------------------------------------
+
+    def switch(self, media: MediaFile,
+               on_done: Callable[[bool, str], None]) -> None:
+        if self.dry_run:
+            LOG.info("DRY_RUN: would switch %s wallpaper: %s",
+                     media.kind, media.path)
+            on_done(True, "dry-run")
+            return
+        if not os.path.isfile(media.path):
+            on_done(False, "file no longer exists: %s" % media.path)
+            return
+        if not os.access(media.path, os.R_OK):
+            on_done(False, "file is not readable: %s" % media.path)
+            return
+        if media.kind == MEDIA_KIND_IMAGE:
+            self._switch_image(media, on_done)
+        else:
+            self._switch_video(media, on_done)
+
+    def cancel_pending(self) -> None:
+        cancel = getattr(self._caller, "cancel_pending", None)
+        if cancel is not None:
+            try:
+                cancel()
+            except Exception:
+                pass
+
+    # -- static images -----------------------------------------------------
+
+    def _switch_image(self, media: MediaFile,
+                      on_done: Callable[[bool, str], None]) -> None:
+        uri = path_to_file_uri(media.path)
+
+        def fallback_to_appearance(reason: str) -> None:
+            LOG.warning(
+                "Desktop panel SetWallpaperTransient failed for %s: %s; "
+                "falling back to deepin-daemon Appearance.Set (no wallpaper "
+                "library copy)", media.path, reason)
+
+            def on_set_done(set_ok: bool, set_error: Optional[str],
+                            _set_reply: Any) -> None:
+                if set_ok:
+                    LOG.info("Applied static wallpaper via Appearance.Set "
+                             "fallback: %s", media.path)
+                    on_done(True, "appearance-fallback")
+                    return
+                LOG.warning(
+                    "Appearance.Set fallback failed for %s: %s; falling back "
+                    "to GSettings %s[0]", media.path, set_error,
+                    SCHEMA_KEY_BACKGROUND_URIS)
+                fallback_ok, fallback_detail = self._fallback_background_uri(
+                    uri)
+                if fallback_ok:
+                    LOG.info(
+                        "Applied static wallpaper via GSettings "
+                        "background-uris[0] fallback: %s", media.path)
+                    on_done(True, "gsettings-fallback")
+                else:
+                    LOG.error(
+                        "Failed to apply static wallpaper %s: panel "
+                        "SetWallpaperTransient error: %s; Appearance.Set "
+                        "error: %s; GSettings fallback error: %s",
+                        media.path, reason, set_error, fallback_detail)
+                    on_done(False, "panel SetWallpaperTransient: %s; "
+                            "Appearance.Set: %s; fallback: %s"
+                            % (reason, set_error, fallback_detail))
+
+            self._caller.call(
+                APPEARANCE_SERVICE, APPEARANCE_PATH, APPEARANCE_IFACE, "Set",
+                "(ss)", ("background", uri), self.appearance_timeout_ms,
+                on_set_done)
+
+        def on_panel_set_done(ok: bool, error: Optional[str],
+                              reply: Any) -> None:
+            if ok:
+                accepted = _variant_to_bool(reply)
+                if accepted is not False:
+                    LOG.info("Applied static wallpaper via desktop panel "
+                             "SetWallpaperTransient: %s", media.path)
+                    on_done(True, "desktop-panel-transient")
+                    return
+                fallback_to_appearance("desktop panel rejected the image")
+                return
+            fallback_to_appearance(error or "D-Bus call failed")
+
+        def set_transient_wallpaper() -> None:
+            self._caller.call(
+                DESKTOP_SERVICE, DESKTOP_PATH, DESKTOP_IFACE,
+                "SetWallpaperTransient", "(s)", (media.path,),
+                self.transient_timeout_ms,
+                on_panel_set_done)
+
+        def on_legacy_stop_done(ok: bool, error: Optional[str],
+                                reply: Any) -> None:
+            if not ok:
+                LOG.info("Could not clear dynamic wallpaper before static "
+                         "image %s via SetDynamicWallpaper: %s (continuing)",
+                         media.path, error)
+            elif _variant_to_bool(reply) is False:
+                LOG.info("Desktop panel rejected clearing dynamic wallpaper "
+                         "(continuing)")
+            set_transient_wallpaper()
+
+        def on_transient_stop_done(ok: bool, error: Optional[str],
+                                   reply: Any) -> None:
+            if ok and _variant_to_bool(reply) is not False:
+                set_transient_wallpaper()
+                return
+            reason = error if not ok else "rejected by desktop panel"
+            LOG.info("Could not stop dynamic wallpaper via "
+                     "SetDynamicWallpaperTransient for %s: %s; trying "
+                     "SetDynamicWallpaper(\"\")", media.path, reason)
+            self._caller.call(
+                DESKTOP_SERVICE, DESKTOP_PATH, DESKTOP_IFACE,
+                "SetDynamicWallpaper", "(s)", ("",),
+                self.stop_video_timeout_ms, on_legacy_stop_done)
+
+        self._caller.call(
+            DESKTOP_SERVICE, DESKTOP_PATH, DESKTOP_IFACE,
+            "SetDynamicWallpaperTransient", "(s)", ("",),
+            self.stop_video_timeout_ms, on_transient_stop_done)
+
+    def _get_background_settings(self):
+        if self._appearance_settings is not None:
+            return self._appearance_settings
+        if self._settings_unavailable:
+            return None
+        Gio, _GLib = _ensure_gi()
+        source = Gio.SettingsSchemaSource.get_default()
+        schema = source.lookup(SCHEMA_ID, True) if source is not None else None
+        if schema is None or schema.get_key(SCHEMA_KEY_BACKGROUND_URIS) is None:
+            self._settings_unavailable = True
+            LOG.error("GSettings schema %r (key %r) is unavailable; cannot "
+                      "fall back", SCHEMA_ID, SCHEMA_KEY_BACKGROUND_URIS)
+            return None
+        try:
+            self._appearance_settings = Gio.Settings.new_full(
+                schema, None, None)
+        except Exception as exc:
+            self._settings_unavailable = True
+            LOG.error("Failed to open GSettings %s: %s", SCHEMA_ID, exc)
+            return None
+        return self._appearance_settings
+
+    def _fallback_background_uri(self, uri: str) -> Tuple[bool, str]:
+        settings = self._get_background_settings()
+        if settings is None:
+            return False, "GSettings schema unavailable"
+        try:
+            current = list(settings.get_strv(SCHEMA_KEY_BACKGROUND_URIS) or [])
+            updated = [uri] + current[1:] if current else [uri]
+            ok = settings.set_strv(SCHEMA_KEY_BACKGROUND_URIS, updated)
+        except Exception as exc:
+            return False, "GSettings error: %s" % exc
+        if ok is False:
+            return False, "GSettings refused background-uris write"
+        return True, ""
+
+    # -- videos ------------------------------------------------------------
+
+    def _validate_video(self, media: MediaFile) -> Tuple[bool, str]:
+        if not os.path.isfile(media.path):
+            return False, "video file does not exist: %s" % media.path
+        if not os.access(media.path, os.R_OK):
+            return False, "video file is not readable: %s" % media.path
+        content_type = (self.content_type_fn(media.path) or "").strip().lower()
+        if not content_type.startswith("video/"):
+            return False, ("file is not detected as a video (%r)"
+                           % content_type)
+        return True, content_type
+
+    def _switch_video(self, media: MediaFile,
+                      on_done: Callable[[bool, str], None]) -> None:
+        valid, detail = self._validate_video(media)
+        if not valid:
+            LOG.warning("Cannot apply video wallpaper %s: %s",
+                        media.path, detail)
+            on_done(False, detail)
+            return
+
+        def on_transient_done(ok: bool, error: Optional[str], reply: Any
+                              ) -> None:
+            if ok and _variant_to_bool(reply) is not False:
+                LOG.info("Applied video wallpaper via desktop panel "
+                         "SetDynamicWallpaperTransient: %s", media.path)
+                on_done(True, "desktop-panel-transient")
+                return
+            transient_reason = (
+                error if not ok else "rejected by desktop panel")
+            LOG.warning(
+                "Desktop panel SetDynamicWallpaperTransient failed for %s "
+                ": %s; falling back to SetDynamicWallpaper (older panels "
+                "copy the video into custom-wallpapers; the transient method "
+                "does not)", media.path, transient_reason)
+
+            def on_legacy_done(legacy_ok: bool, legacy_error: Optional[str],
+                               legacy_reply: Any) -> None:
+                if legacy_ok and _variant_to_bool(legacy_reply) is not False:
+                    LOG.warning(
+                        "Applied video wallpaper via legacy desktop panel "
+                        "SetDynamicWallpaper fallback (older panels copy the "
+                        "video into custom-wallpapers): %s", media.path)
+                    on_done(True, "desktop-panel-legacy-fallback")
+                    return
+                legacy_reason = (
+                    legacy_error if not legacy_ok
+                    else "rejected by desktop panel")
+                LOG.warning("SetDynamicWallpaper fallback failed for %s: %s",
+                            media.path, legacy_reason)
+                on_done(False, "SetDynamicWallpaperTransient: %s; "
+                        "SetDynamicWallpaper: %s"
+                        % (transient_reason, legacy_reason))
+
+            self._caller.call(
+                DESKTOP_SERVICE, DESKTOP_PATH, DESKTOP_IFACE,
+                "SetDynamicWallpaper", "(s)", (media.path,),
+                self.legacy_video_timeout_ms, on_legacy_done)
+
+        self._caller.call(
+            DESKTOP_SERVICE, DESKTOP_PATH, DESKTOP_IFACE,
+            "SetDynamicWallpaperTransient", "(s)", (media.path,),
+            self.transient_timeout_ms, on_transient_done)
+
+
+# ---------------------------------------------------------------------------
+# logind wakeup watcher
+# ---------------------------------------------------------------------------
+
+class Login1SleepWatcher:
+    """Subscribes to logind PrepareForSleep and invokes on_resume() on wake."""
+
+    def __init__(self, on_resume: Callable[[], None],
+                 bus_getter: Optional[Callable[[], Any]] = None) -> None:
+        self._on_resume = on_resume
+        self._bus_getter = bus_getter
+        self._bus = None
+        self._subscription_id = 0
+
+    def ensure_subscribed(self) -> bool:
+        if self._subscription_id:
+            return True
+        Gio, _GLib = _ensure_gi()
+        try:
+            if self._bus_getter is not None:
+                bus = self._bus_getter()
+            else:
+                bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        except Exception as exc:
+            LOG.warning("Cannot connect to system bus for logind wakeup: %s",
+                        getattr(exc, "message", exc))
+            return False
+        if bus is None:
+            LOG.warning("System bus unavailable; wakeup policy disabled")
+            return False
+        try:
+            self._subscription_id = bus.signal_subscribe(
+                LOGIN1_SERVICE, LOGIN1_IFACE, LOGIN1_SLEEP_SIGNAL,
+                LOGIN1_PATH, None, Gio.DBusSignalFlags.NONE,
+                self._on_signal, None)
+        except Exception as exc:
+            LOG.warning("Failed to subscribe to logind %s: %s",
+                        LOGIN1_SLEEP_SIGNAL, getattr(exc, "message", exc))
+            self._subscription_id = 0
+            return False
+        self._bus = bus
+        LOG.info("Subscribed to logind %s for wakeup policy",
+                 LOGIN1_SLEEP_SIGNAL)
+        return True
+
+    def _on_signal(self, _connection, _sender_name, _object_path,
+                   _interface_name, _signal_name, parameters, _user_data):
+        try:
+            unpacked = parameters.unpack()
+            before = bool(unpacked[0])
+        except Exception as exc:
+            LOG.warning("Malformed logind %s signal: %s",
+                        LOGIN1_SLEEP_SIGNAL, exc)
+            return
+        if before:
+            LOG.info("System is suspending (PrepareForSleep=true)")
+            return
+        LOG.info("System resumed (PrepareForSleep=false)")
+        try:
+            self._on_resume()
+        except Exception as exc:
+            LOG.exception("Wakeup handler failed: %s", exc)
+
+    def close(self) -> None:
+        if self._subscription_id and self._bus is not None:
+            try:
+                self._bus.signal_unsubscribe(self._subscription_id)
+            except Exception:
+                pass
+        self._subscription_id = 0
+        self._bus = None
+
+
+# ---------------------------------------------------------------------------
+# Runtime daemon (GLib main loop, timers, monitor, login/wakeup, switching)
+# ---------------------------------------------------------------------------
+
+class SlideshowDaemon:
+    """Runtime orchestration around SlideshowEngine."""
+
+    def __init__(self, engine: SlideshowEngine, policy_source: Any,
+                 switcher: Any = None, dry_run: bool = False,
+                 runtime_dir: Optional[str] = None,
+                 debounce_ms: int = DEFAULT_DEBOUNCE_MS,
+                 session_id_fn: Optional[Callable[[], str]] = None,
+                 login_watcher: Any = None,
+                 fallback_default_paths: Optional[Sequence[str]] = None,
+                 fallback_builtin_dirs: Optional[Sequence[str]] = None,
+                 black_cache_dir: Optional[str] = None,
+                 fallback_log_interval: float =
+                 DEFAULT_FALLBACK_LOG_INTERVAL,
+                appearance_settings: Any = None,
+                dynamic_wallpaper_path: Optional[str] = None,
+                dynamic_wallpaper_paths: Optional[Sequence[str]] = None,
+                manual_source_path: Optional[str] = None,
+                manual_source_paths: Optional[Sequence[str]] = None,
+                manual_suppress_seconds: float =
+                DEFAULT_MANUAL_SUPPRESS_SECONDS,
+                manual_debounce_ms: int = DEFAULT_MANUAL_DEBOUNCE_MS,
+                 video_self_event_ttl_seconds: float =
+                 DEFAULT_VIDEO_SELF_EVENT_TTL_SECONDS
+                 ) -> None:
+        self.engine = engine
+        self.policy_source = policy_source
+        self.dry_run = dry_run
+        self.switcher = switcher
+        if self.switcher is None and not dry_run:
+            self.switcher = WallpaperSwitcher()
+        self.runtime_dir = (os.path.abspath(os.path.expanduser(runtime_dir))
+                            if runtime_dir is not None
+                            else default_runtime_dir())
+        self.debounce_ms = debounce_ms
+        self.session_id_fn = session_id_fn or current_session_id
+        self.login_watcher = login_watcher
+
+        self.fallback_default_paths = (
+            tuple(fallback_default_paths)
+            if fallback_default_paths is not None
+            else default_fallback_paths())
+        self.fallback_builtin_dirs = (
+            tuple(fallback_builtin_dirs)
+            if fallback_builtin_dirs is not None
+            else default_builtin_wallpaper_dirs())
+        self.black_cache_dir = (
+            os.path.abspath(os.path.expanduser(black_cache_dir))
+            if black_cache_dir is not None else default_black_cache_dir())
+        self.fallback_log_interval = max(0.0, float(fallback_log_interval))
+        self.appearance_settings = appearance_settings
+        if dynamic_wallpaper_paths is not None:
+            raw_dynamic_paths = list(dynamic_wallpaper_paths)
+        elif dynamic_wallpaper_path is not None:
+            raw_dynamic_paths = [dynamic_wallpaper_path]
+        else:
+            raw_dynamic_paths = list(default_dynamic_wallpaper_paths())
+        self.dynamic_wallpaper_paths: List[str] = []
+        for raw_path in raw_dynamic_paths:
+            if not raw_path:
+                continue
+            expanded = os.path.abspath(os.path.expanduser(str(raw_path)))
+            if expanded not in self.dynamic_wallpaper_paths:
+                self.dynamic_wallpaper_paths.append(expanded)
+        if not self.dynamic_wallpaper_paths:
+            self.dynamic_wallpaper_paths = [default_dynamic_wallpaper_path()]
+        # Backwards-compatible single-path attribute (primary writer path).
+        self.dynamic_wallpaper_path = self.dynamic_wallpaper_paths[0]
+        if manual_source_paths is not None:
+            raw_manual_paths = list(manual_source_paths)
+        elif manual_source_path is not None:
+            raw_manual_paths = [manual_source_path]
+        else:
+            raw_manual_paths = list(default_manual_source_paths())
+        self.manual_source_paths: List[str] = []
+        for raw_path in raw_manual_paths:
+            if not raw_path:
+                continue
+            expanded = os.path.abspath(os.path.expanduser(str(raw_path)))
+            if expanded not in self.manual_source_paths:
+                self.manual_source_paths.append(expanded)
+        if not self.manual_source_paths:
+            self.manual_source_paths = [default_manual_source_path()]
+        self.manual_source_path = self.manual_source_paths[0]
+        self.manual_suppress_seconds = max(0.0,
+                                           float(manual_suppress_seconds))
+        self.manual_debounce_ms = max(1, int(manual_debounce_ms))
+        self.video_self_event_ttl_seconds = max(
+            0.0, float(video_self_event_ttl_seconds))
+
+        self._policy = Policy()
+        self._timer_id = 0
+        self._monitor_source = 0
+        self._config_monitor = None
+        self._config_monitor_handler = 0
+        self._policy_change_handler: Any = None
+        self._generation = 0
+        self._pending = False
+        self._active_round: Optional[SelectionRound] = None
+        self._active_generation = 0
+        self._active_reason = ""
+        self._shutting_down = False
+        self._started = False
+
+        # Manual wallpaper change detection (external GSettings/file changes).
+        self._manual_suppress_until = 0.0
+        self._self_applied_video_paths: Dict[str, float] = {}
+        self._background_uris_handler: Any = None
+        self._dynamic_monitors: List[Tuple[str, Any, int]] = []
+        self._dynamic_debounce_source = 0
+
+        # All-invalid fallback chain state.
+        self._fallback_candidates: List[MediaFile] = []
+        self._fallback_index = 0
+        self._fallback_generation = 0
+        self._fallback_reason = ""
+        self._fallback_stage = ""
+        self._fallback_epoch = 0
+        self._log_throttle: Dict[str, float] = {}
+
+    # -- lifecycle ---------------------------------------------------------
+
+    def start(self) -> None:
+        self._started = True
+        settings = self.engine.start()
+        self._setup_config_monitor()
+        self._setup_manual_monitors()
+        self._policy_change_handler = self.policy_source.connect_changed(
+            self._on_policy_changed)
+        try:
+            raw_policy = self.policy_source.get_policy()
+        except Exception as exc:
+            LOG.warning("Failed to read initial slideshow policy: %s", exc)
+            raw_policy = ""
+        LOG.info("Starting %s %s (config_dir=%s, source=%s, order=%s, "
+                 "runtime_dir=%s, dry_run=%s)", APP_NAME, __version__,
+                 self.engine.config_dir, settings.source, settings.order,
+                 self.runtime_dir, self.dry_run)
+        self._apply_policy(raw_policy, initial=True)
+
+    def stop(self) -> None:
+        if self._shutting_down:
+            return
+        self._shutting_down = True
+        self._clear_timer()
+        self._active_round = None
+        self._pending = False
+        self._fallback_candidates = []
+        self._fallback_index = 0
+        self._fallback_stage = ""
+        self._clear_monitor_source()
+        self._clear_dynamic_debounce()
+        if self.appearance_settings is not None \
+                and self._background_uris_handler is not None:
+            try:
+                self.appearance_settings.disconnect(
+                    self._background_uris_handler)
+            except Exception as exc:
+                LOG.debug("Error while disconnecting background-uris "
+                          "watcher: %s", exc)
+            self._background_uris_handler = None
+        for _parent, monitor, handler_id in self._dynamic_monitors:
+            try:
+                if handler_id:
+                    monitor.disconnect(handler_id)
+                monitor.cancel()
+            except Exception as exc:
+                LOG.debug("Error while stopping dynamicWallpaper monitor: %s",
+                          exc)
+        self._dynamic_monitors = []
+        self._self_applied_video_paths.clear()
+        if self._config_monitor is not None:
+            try:
+                if self._config_monitor_handler:
+                    self._config_monitor.disconnect(
+                        self._config_monitor_handler)
+                self._config_monitor.cancel()
+            except Exception as exc:
+                LOG.debug("Error while stopping config monitor: %s", exc)
+            self._config_monitor = None
+            self._config_monitor_handler = 0
+        if self._policy_change_handler is not None:
+            try:
+                self.policy_source.disconnect_changed(
+                    self._policy_change_handler)
+            except Exception as exc:
+                LOG.debug("Error while disconnecting policy source: %s", exc)
+            self._policy_change_handler = None
+        if self.login_watcher is not None:
+            try:
+                self.login_watcher.close()
+            except Exception as exc:
+                LOG.debug("Error while closing login watcher: %s", exc)
+        if self.switcher is not None:
+            try:
+                self.switcher.cancel_pending()
+            except Exception as exc:
+                LOG.debug("Error while cancelling pending switch: %s", exc)
+        LOG.info("wallpaper-slideshow stopped")
+
+    # -- manual wallpaper change detection ---------------------------------
+
+    def _setup_manual_monitors(self) -> None:
+        """Watch external manual wallpaper changes (static and video)."""
+        if self.appearance_settings is not None:
+            try:
+                self._background_uris_handler = \
+                    self.appearance_settings.connect(
+                        "changed::background-uris",
+                        self._on_background_uris_changed)
+            except Exception as exc:
+                LOG.warning("Cannot watch GSettings %s %s for manual wallpaper "
+                            "changes: %s", SCHEMA_ID,
+                            SCHEMA_KEY_BACKGROUND_URIS, exc)
+                self._background_uris_handler = None
+        # Watch every candidate path's parent directory.  Directories are
+        # created if missing so a future dynamicWallpaper file creation is
+        # captured even when the user has never used a video wallpaper before.
+        parents: Dict[str, Set[str]] = {}
+        for target in self.dynamic_wallpaper_paths:
+            parent = os.path.dirname(target) or "."
+            parents.setdefault(parent, set()).add(os.path.basename(target))
+        self._dynamic_monitors = []
+        Gio, _GLib = _ensure_gi()
+        for parent, names in parents.items():
+            try:
+                os.makedirs(parent, exist_ok=True)
+                monitor = Gio.File.new_for_path(parent).monitor_directory(
+                    Gio.FileMonitorFlags.NONE, None)
+                handler_id = monitor.connect(
+                    "changed", self._on_dynamic_file_changed)
+                self._dynamic_monitors.append((parent, monitor, handler_id))
+            except Exception as exc:
+                LOG.warning("Cannot watch dynamic wallpaper directory %s "
+                            "(for %s) for manual changes: %s", parent,
+                            sorted(names), exc)
+
+    def _clear_dynamic_debounce(self) -> None:
+        if self._dynamic_debounce_source:
+            try:
+                _ensure_gi()[1].source_remove(self._dynamic_debounce_source)
+            except Exception:
+                pass
+            self._dynamic_debounce_source = 0
+
+    def _on_background_uris_changed(self, settings, key=None) -> None:
+        if self._shutting_down:
+            return
+        try:
+            self._handle_manual_change("background-uris")
+        except Exception as exc:
+            LOG.exception("Failed to handle background-uris change: %s", exc)
+
+    def _on_dynamic_file_changed(self, _monitor, file, other_file,
+                                 event_type) -> None:
+        targets = {os.path.basename(path)
+                   for path in self.dynamic_wallpaper_paths}
+        names: List[str] = []
+        for candidate in (file, other_file):
+            if candidate is not None:
+                try:
+                    basename = candidate.get_basename()
+                except Exception:
+                    basename = None
+                if basename:
+                    names.append(basename)
+        if not any(name in targets for name in names):
+            LOG.debug("Ignoring dynamicWallpaper monitor event %s for %s",
+                      event_type, names)
+            return
+        LOG.debug("dynamicWallpaper file event %s; debouncing %d ms",
+                  event_type, self.manual_debounce_ms)
+        self._clear_dynamic_debounce()
+        _Gio, GLib = _ensure_gi()
+
+        def on_debounce() -> bool:
+            self._dynamic_debounce_source = 0
+            if self._shutting_down:
+                return False
+            try:
+                self._handle_manual_change("dynamicWallpaper")
+            except Exception as exc:
+                LOG.exception("Failed to handle dynamicWallpaper change: %s",
+                              exc)
+            return False
+
+        self._dynamic_debounce_source = GLib.timeout_add(
+            self.manual_debounce_ms, on_debounce)
+
+    def _is_self_apply_suppressed(self) -> bool:
+        if self._pending:
+            return True
+        return time.monotonic() < self._manual_suppress_until
+
+    def _is_self_applied_video(self, path: Optional[str]) -> bool:
+        """Return True while *path* is a recently self-applied video.
+
+        Only videos keep a short path TTL (to cover the panel's asynchronous
+        dynamicWallpaper write).  Images never get a permanent path blacklist:
+        after the suppression window, re-selecting a previously played image
+        is recognized as an external manual change.
+        """
+        if not path:
+            return False
+        canonical = (os.path.realpath(path) if os.path.isfile(path)
+                     else os.path.normpath(path))
+        expiry = self._self_applied_video_paths.get(canonical)
+        if expiry is None:
+            return False
+        if time.monotonic() < expiry:
+            return True
+        self._self_applied_video_paths.pop(canonical, None)
+        return False
+
+    def _begin_self_apply(self, media: MediaFile) -> None:
+        """Start the self-event suppression window for an apply we initiated."""
+        now = time.monotonic()
+        if self.manual_suppress_seconds > 0:
+            self._manual_suppress_until = max(
+                self._manual_suppress_until,
+                now + self.manual_suppress_seconds)
+        if media.kind == MEDIA_KIND_VIDEO \
+                and self.video_self_event_ttl_seconds > 0:
+            self._self_applied_video_paths[media.path] = (
+                now + self.video_self_event_ttl_seconds)
+            for key, expiry in list(self._self_applied_video_paths.items()):
+                if expiry <= now:
+                    self._self_applied_video_paths.pop(key, None)
+
+    def _read_dynamic_wallpaper_value(
+            self, config_path: Optional[str] = None) -> Optional[str]:
+        path = config_path or self.dynamic_wallpaper_path
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                raw = handle.read().strip()
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            LOG.debug("Cannot read %s: %s", path, exc)
+            return None
+        if not raw:
+            return None
+        return file_uri_to_path(raw)
+
+    def _read_current_dynamic_video(self) -> Optional[str]:
+        """Pick the valid, newest dynamicWallpaper video across both paths."""
+        candidates: List[Tuple[float, str]] = []
+        for config_path in self.dynamic_wallpaper_paths:
+            value = self._read_dynamic_wallpaper_value(config_path)
+            if not value or not self._is_valid_video_file(value):
+                continue
+            try:
+                mtime = os.path.getmtime(config_path)
+            except OSError:
+                mtime = 0.0
+            candidates.append((mtime, value))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        return candidates[0][1]
+
+    def _is_valid_video_file(self, path: Optional[str]) -> bool:
+        if not path or not os.path.isfile(path) \
+                or not os.access(path, os.R_OK):
+            return False
+        try:
+            content_type = (self.engine.content_type_fn(path) or "")
+            return content_type.strip().lower().startswith("video/")
+        except Exception:
+            return False
+
+    def _read_background_uris(self) -> List[str]:
+        if self.appearance_settings is None:
+            return []
+        try:
+            return list(self.appearance_settings.get_strv(
+                SCHEMA_KEY_BACKGROUND_URIS) or [])
+        except Exception as exc:
+            LOG.debug("Cannot read GSettings %s %s: %s", SCHEMA_ID,
+                      SCHEMA_KEY_BACKGROUND_URIS, exc)
+            return []
+
+    def _read_current_manual_wallpaper(self) -> Optional[str]:
+        """Read the actual wallpaper: valid dynamic video, else background-uris[0]."""
+        dynamic = self._read_current_dynamic_video()
+        if dynamic:
+            return os.path.realpath(dynamic)
+        for uri in self._read_background_uris():
+            local = file_uri_to_path(uri)
+            if not local:
+                continue
+            if os.path.isfile(local):
+                return os.path.realpath(local)
+            return os.path.normpath(local)
+        return None
+
+    def _handle_manual_change(self, origin: str) -> None:
+        if self._shutting_down:
+            return
+        if self._is_self_apply_suppressed():
+            LOG.debug("Ignoring %s wallpaper change during self-apply "
+                      "suppression", origin)
+            return
+        current = self._read_current_manual_wallpaper()
+        # Only a dynamicWallpaper event for a recently self-applied video is
+        # ignored by path TTL; image background-uris events become manual as
+        # soon as the suppression window has expired (no permanent blacklist).
+        if (origin == "dynamicWallpaper" and current
+                and self._is_self_applied_video(current)):
+            LOG.debug("Ignoring self-applied video wallpaper change (%s): %s",
+                      origin, current)
+            return
+        LOG.info("External manual wallpaper change detected (%s): current=%r",
+                 origin, current)
+        playlist_path = current
+        auto_result: Optional[AutoAddResult] = None
+        if current and self._policy.kind in (POLICY_SECONDS, POLICY_LOGIN,
+                                             POLICY_WAKEUP):
+            auto_result = self._auto_add_manual_wallpaper(current)
+            if auto_result is not None and auto_result.path:
+                playlist_path = auto_result.path
+        updated = bool(playlist_path
+                       and self.engine.note_manual_wallpaper(playlist_path))
+        if updated:
+            LOG.info("Manual wallpaper is in the current pool; playlist state "
+                     "updated (order=%s, last_file=%s)",
+                     self.engine.settings.order, self.engine.state.last_file)
+        elif playlist_path:
+            LOG.info("Manual wallpaper %s is not in the current pool "
+                     "(source=%s); playlist state unchanged", playlist_path,
+                     self.engine.settings.source)
+        else:
+            LOG.info("Could not determine current wallpaper; playlist state "
+                     "unchanged")
+        self._reset_timer_after_manual()
+
+    # -- scheme A: auto-add manually selected wallpapers to the playlist -----
+
+    def _auto_add_manual_wallpaper(self, current: str
+                                   ) -> Optional[AutoAddResult]:
+        """Add *current* manual wallpaper to the active category/dir source.
+
+        Only active slideshow policies with a ``category:<name>`` or
+        ``dir:<folder>`` source auto-add.  Scheme A deliberately does not
+        create an "unnamed category"; ``all``/``system``/``custom`` sources
+        leave the manual wallpaper where the manual persistence flow put it.
+
+        The original file path is recovered from the manual-source marker
+        written by chooser/panel/FileUtils when it matches the currently
+        displayed wallpaper; otherwise the current path is used.  Returns
+        the AutoAddResult for logging/state, or None when no destination
+        applies.
+        """
+        source = self.engine.settings.source
+        if source.startswith(SOURCE_CATEGORY_PREFIX):
+            kind = "category"
+            destination = source[len(SOURCE_CATEGORY_PREFIX):].strip()
+        elif source.startswith(SOURCE_DIR_PREFIX):
+            kind = "dir"
+            destination = os.path.expanduser(
+                source[len(SOURCE_DIR_PREFIX):])
+        else:
+            LOG.debug("Source %r is not a category or folder; manual "
+                      "wallpaper is not auto-added", source)
+            return None
+        if not destination:
+            LOG.warning("Cannot auto-add manual wallpaper: source %r has an "
+                        "empty destination", source)
+            return None
+
+        markers = read_manual_source_markers(self.manual_source_paths)
+        original, origin = select_original_manual_source(
+            current, markers, self.engine.content_type_fn)
+        if not original:
+            LOG.warning("Auto-add skipped: cannot resolve the manual "
+                        "wallpaper source for %r", current)
+            return None
+        LOG.info("Auto-add manual wallpaper: source=%s destination=%r "
+                 "original=%s (from %s marker)", source, destination,
+                 original, origin)
+
+        if kind == "category":
+            pool_paths = [item.path for item in self.engine.build_pool()]
+            result = auto_add_to_category(
+                self.engine.config_dir, destination, original,
+                content_type_fn=self.engine.content_type_fn,
+                pool_paths=pool_paths)
+        else:
+            folder = os.path.abspath(destination)
+            if is_reserved_wallpaper_dir(
+                    folder, custom_dir=self.engine.custom_dir):
+                LOG.warning("Auto-add skipped: folder source %s is a "
+                            "reserved directory", folder)
+                return None
+            if not os.path.isdir(folder):
+                LOG.warning("Auto-add skipped: folder source does not exist: "
+                            "%s", folder)
+                return None
+            result = auto_add_to_folder(
+                folder, original,
+                content_type_fn=self.engine.content_type_fn,
+                custom_library_dirs=custom_wallpaper_library_dirs(
+                    self.engine.custom_dir))
+
+        if result.status in ("added", "exists", "already_in_pool"):
+            LOG.info("Auto-add %s: %s", result.status, result.message)
+            return result
+        if result.status == "skipped":
+            LOG.warning("Auto-add skipped: %s", result.message)
+        else:
+            LOG.warning("Auto-add failed: %s", result.message)
+        return None
+
+    def _reset_timer_after_manual(self) -> None:
+        if self._policy.kind == POLICY_SECONDS:
+            self._clear_timer()
+            self._arm_timer()
+            LOG.info("Manual wallpaper change: interval timer reset to full "
+                     "%d seconds", self._policy.seconds)
+        elif self._policy.kind in (POLICY_LOGIN, POLICY_WAKEUP):
+            LOG.info("Manual wallpaper change: %s policy has no interval "
+                     "timer to reset", self._policy.kind)
+        else:
+            LOG.info("Manual wallpaper change: slideshow is off; no timer to "
+                     "reset")
+
+    # -- config monitor ----------------------------------------------------
+
+    def _setup_config_monitor(self) -> None:
+        try:
+            os.makedirs(self.engine.config_dir, exist_ok=True)
+        except OSError as exc:
+            LOG.warning("Cannot create config directory %s: %s",
+                        self.engine.config_dir, exc)
+        try:
+            Gio, _GLib = _ensure_gi()
+            directory = Gio.File.new_for_path(self.engine.config_dir)
+            self._config_monitor = directory.monitor_directory(
+                Gio.FileMonitorFlags.NONE, None)
+            self._config_monitor_handler = self._config_monitor.connect(
+                "changed", self._on_file_changed)
+        except Exception as exc:
+            LOG.warning("Cannot monitor config directory %s: %s",
+                        self.engine.config_dir, exc)
+            self._config_monitor = None
+            self._config_monitor_handler = 0
+
+    def _on_file_changed(self, _monitor, file, other_file, event_type) -> None:
+        names: List[str] = []
+        for candidate in (file, other_file):
+            if candidate is not None:
+                try:
+                    basename = candidate.get_basename()
+                except Exception:
+                    basename = None
+                if basename:
+                    names.append(basename)
+        if not any(name in WATCHED_CONFIG_FILES for name in names):
+            LOG.debug("Ignoring config monitor event %s for %s",
+                      event_type, names)
+            return
+        LOG.debug("Config file event %s for %s; debouncing %d ms",
+                  event_type, names, self.debounce_ms)
+        self._clear_monitor_source()
+        _Gio, GLib = _ensure_gi()
+
+        def on_debounce() -> bool:
+            self._monitor_source = 0
+            self._on_config_changed()
+            return False
+
+        self._monitor_source = GLib.timeout_add(self.debounce_ms, on_debounce)
+
+    def _clear_monitor_source(self) -> None:
+        if self._monitor_source:
+            try:
+                _ensure_gi()[1].source_remove(self._monitor_source)
+            except Exception:
+                pass
+            self._monitor_source = 0
+
+    def _on_config_changed(self) -> None:
+        if self._shutting_down:
+            return
+        try:
+            result = self.engine.reload()
+        except Exception as exc:
+            LOG.exception("Failed to reload wallpaper configuration: %s", exc)
+            return
+        if result.settings_changed:
+            LOG.info(
+                "Slideshow settings changed: source %s -> %s, order %s -> %s "
+                "(state reset=%s)",
+                result.previous_source, result.settings.source,
+                result.previous_order, result.settings.order,
+                result.state_reset)
+            # Source/order changes reset state and re-arm the interval timer
+            # from scratch (wait N seconds before the next switch).
+            self._clear_timer()
+            if self._policy.kind == POLICY_SECONDS:
+                self._arm_timer()
+            elif self._policy.kind == POLICY_LOGIN:
+                LOG.info("Login policy: login switch is only evaluated on "
+                         "plugin startup; new source/order applies next login")
+        else:
+            LOG.info("Wallpaper config files changed (categories/folders); "
+                     "the pool will be rescanned on the next switch")
+
+    # -- policy and timer --------------------------------------------------
+
+    def _on_policy_changed(self, raw_policy: str) -> None:
+        if self._shutting_down:
+            return
+        try:
+            self._apply_policy(raw_policy, initial=False)
+        except Exception as exc:
+            LOG.exception("Failed to apply changed slideshow policy %r: %s",
+                          raw_policy, exc)
+
+    def _apply_policy(self, raw_policy: Any, initial: bool) -> None:
+        old_policy = self._policy
+        parsed = parse_policy(raw_policy)
+        if parsed.kind == POLICY_INVALID:
+            LOG.warning("Invalid wallpaper-slideshow policy %r; treating as off",
+                        raw_policy)
+            effective = Policy(kind=POLICY_OFF, raw=parsed.raw)
+        else:
+            effective = parsed
+        self._policy = effective
+        self._clear_timer()
+        if not initial and effective != old_policy:
+            LOG.info("Slideshow policy changed: %r (%s) -> %r (%s)",
+                     old_policy.raw, old_policy.kind,
+                     effective.raw, effective.kind)
+        if effective.kind == POLICY_SECONDS:
+            self._arm_timer()
+        elif effective.kind == POLICY_LOGIN:
+            if initial:
+                self._handle_login()
+            else:
+                LOG.info("Login policy selected at runtime; no timer is armed "
+                         "(switch happens on the next plugin/session start)")
+        elif effective.kind == POLICY_WAKEUP:
+            self._ensure_login_watcher()
+        else:
+            LOG.info("Slideshow disabled (policy=%r)", raw_policy)
+
+    def _arm_timer(self) -> None:
+        if self._policy.kind != POLICY_SECONDS:
+            return
+        _ensure_gi()
+        seconds = self._policy.seconds
+        self._timer_id = GLib.timeout_add_seconds(seconds, self._on_timer)
+        LOG.info("Timer armed: first switch in %d seconds, then every %d "
+                 "seconds", seconds, seconds)
+
+    def _clear_timer(self) -> None:
+        if self._timer_id:
+            try:
+                _ensure_gi()[1].source_remove(self._timer_id)
+            except Exception:
+                pass
+            self._timer_id = 0
+
+    def _on_timer(self) -> bool:
+        if self._shutting_down or self._policy.kind != POLICY_SECONDS:
+            self._timer_id = 0
+            return False
+        LOG.debug("Interval timer elapsed (%ss)", self._policy.seconds)
+        self.request_switch("timer")
+        return True
+
+    # -- login / wakeup ----------------------------------------------------
+
+    def _handle_login(self) -> None:
+        marker_path = os.path.join(self.runtime_dir, LOGIN_MARKER_FILENAME)
+        current = self.session_id_fn() or ""
+        previous = read_login_marker(marker_path)
+        if previous is not None and previous == current:
+            LOG.info("Login slideshow already handled for session %r; "
+                     "skipping", current)
+            return
+        LOG.info("Login slideshow: session marker %r -> %r; switching once",
+                 previous, current)
+        switched = self.request_switch("login")
+        if not switched:
+            LOG.warning("Login slideshow: no wallpaper was switched (empty "
+                        "pool or busy); still recording this session")
+        if write_login_marker(self.runtime_dir, current):
+            LOG.info("Login marker updated: %s (session_id=%r)",
+                     marker_path, current)
+        else:
+            LOG.warning("Login marker could not be written; login switch may "
+                        "repeat if the plugin restarts")
+
+    def _ensure_login_watcher(self) -> None:
+        if self.login_watcher is None:
+            self.login_watcher = Login1SleepWatcher(self._on_system_resumed)
+        try:
+            subscribed = bool(self.login_watcher.ensure_subscribed())
+        except Exception as exc:
+            LOG.warning("Failed to set up logind wakeup watcher: %s", exc)
+            subscribed = False
+        if not subscribed:
+            LOG.warning("logind PrepareForSleep subscription unavailable; "
+                        "wakeup policy will not trigger switches")
+
+    def _on_system_resumed(self) -> None:
+        if self._shutting_down:
+            return
+        if self._policy.kind != POLICY_WAKEUP:
+            LOG.debug("System resumed while policy is %s; ignoring",
+                      self._policy.kind)
+            return
+        LOG.info("System resumed with wakeup policy; switching once")
+        switched = self.request_switch("wakeup")
+        if not switched:
+            LOG.warning("Wakeup slideshow: no wallpaper switched (empty pool "
+                        "or busy)")
+
+    # -- fallback logging --------------------------------------------------
+
+    def _throttled_log(self, level: int, key: str, message: str,
+                       *args) -> None:
+        """Log a fallback message, suppressing repeats within the interval."""
+        now = time.monotonic()
+        interval = self.fallback_log_interval
+        last = self._log_throttle.get(key)
+        if last is not None and interval > 0 and (now - last) < interval:
+            LOG.debug("(suppressed repeat) " + message, *args)
+            return
+        self._log_throttle[key] = now
+        LOG.log(level, message, *args)
+
+    # -- switching ---------------------------------------------------------
+
+    def _mark_self_apply_cycle_start(self) -> None:
+        if self.manual_suppress_seconds > 0:
+            self._manual_suppress_until = max(
+                self._manual_suppress_until,
+                time.monotonic() + self.manual_suppress_seconds)
+
+    def request_switch(self, reason: str) -> bool:
+        """Start one bounded selection round (or the fallback chain)."""
+        if self._shutting_down:
+            return False
+        if self._pending and not self.dry_run:
+            LOG.info("Switch trigger (%s) skipped: a previous switch is still "
+                     "in progress", reason)
+            return False
+        selection_round = self.engine.begin_round()
+        if selection_round is None:
+            if self.dry_run:
+                LOG.warning("Switch trigger (%s) skipped: no valid candidate "
+                            "wallpaper (source=%s order=%s); DRY_RUN does not "
+                            "apply fallback chain", reason,
+                            self.engine.settings.source,
+                            self.engine.settings.order)
+                return False
+            self._generation += 1
+            generation = self._generation
+            self._pending = True
+            self._active_round = None
+            self._active_generation = generation
+            self._active_reason = reason
+            self._mark_self_apply_cycle_start()
+            self._start_fallback(generation, reason, exclude_paths=[])
+            return True
+
+        self._generation += 1
+        generation = self._generation
+
+        if self.dry_run:
+            media = selection_round.next_candidate()
+            if media is None:
+                LOG.warning("Switch trigger (%s) skipped: no candidate "
+                            "(source=%s order=%s)", reason,
+                            self.engine.settings.source,
+                            self.engine.settings.order)
+                return False
+            LOG.info("Selected wallpaper: source=%s order=%s type=%s file=%s "
+                     "(attempt 1/%d)", self.engine.settings.source,
+                     self.engine.settings.order, media.kind, media.path,
+                     selection_round.max_attempts)
+            selection_round.mark_succeeded(media)
+            self.engine.commit_round(selection_round)
+            LOG.info("Switch trigger (%s): DRY_RUN selected type=%s file=%s "
+                     "(not applying)", reason, media.kind, media.path)
+            return True
+
+        self._pending = True
+        self._active_round = selection_round
+        self._active_generation = generation
+        self._active_reason = reason
+        self._mark_self_apply_cycle_start()
+        LOG.info("Switch trigger (%s): starting round with up to %d "
+                 "candidate attempt(s) (source=%s order=%s)", reason,
+                 selection_round.max_attempts, self.engine.settings.source,
+                 self.engine.settings.order)
+        self._start_next_attempt(generation, reason)
+        return True
+
+    def _start_next_attempt(self, generation: int, reason: str) -> None:
+        selection_round = self._active_round
+        if selection_round is None or self._shutting_down \
+                or generation != self._generation:
+            return
+        if selection_round.epoch != self.engine.epoch:
+            LOG.info("Configuration changed while switching; aborting "
+                     "remaining candidate attempts")
+            self._finish_cycle(generation)
+            return
+        media = selection_round.next_candidate()
+        if media is None:
+            self._finish_round_exhausted(selection_round, reason)
+            return
+        attempt = selection_round.attempts
+        total = selection_round.max_attempts
+        LOG.info("Selected wallpaper: source=%s order=%s type=%s file=%s "
+                 "(attempt %d/%d)", self.engine.settings.source,
+                 self.engine.settings.order, media.kind, media.path,
+                 attempt, total)
+        self._begin_self_apply(media)
+        handled = {"done": False}
+
+        def callback(ok: bool, detail: str) -> None:
+            handled["done"] = True
+            self._on_attempt_done(generation, selection_round, media,
+                                  ok, detail, reason)
+
+        try:
+            self.switcher.switch(media, callback)
+        except Exception as exc:
+            LOG.exception("Unexpected error while starting wallpaper switch: "
+                          "%s", exc)
+            if not handled["done"]:
+                self._on_attempt_done(generation, selection_round, media,
+                                      False, "internal error: %s" % exc,
+                                      reason)
+
+    def _on_attempt_done(self, generation: int,
+                         selection_round: SelectionRound, media: MediaFile,
+                         ok: bool, detail: str, reason: str) -> None:
+        if generation != self._generation:
+            LOG.debug("Ignoring stale switch result for %s", media.path)
+            return
+        if self._shutting_down:
+            self._pending = False
+            self._active_round = None
+            LOG.debug("Ignoring switch result during shutdown for %s",
+                      media.path)
+            return
+        if ok:
+            attempt = selection_round.attempts
+            total = selection_round.max_attempts
+            selection_round.mark_succeeded(media)
+            committed = self.engine.commit_round(selection_round)
+            self._finish_cycle(generation)
+            LOG.info("Wallpaper switch succeeded (trigger=%s, attempt %d/%d): "
+                     "type=%s file=%s (%s)%s", reason, attempt, total,
+                     media.kind, media.path, detail,
+                     "" if committed else
+                     "; state not updated because configuration changed")
+            return
+
+        selection_round.mark_failed(media, detail)
+        attempt = selection_round.attempts
+        total = selection_round.max_attempts
+        LOG.warning("Wallpaper apply failed (trigger=%s, attempt %d/%d): "
+                    "type=%s file=%s: %s; trying next candidate",
+                    reason, attempt, total, media.kind, media.path, detail)
+        if selection_round.epoch != self.engine.epoch:
+            LOG.info("Configuration changed while switching; aborting "
+                     "remaining candidate attempts")
+            self._finish_cycle(generation)
+            return
+        self._start_next_attempt(generation, reason)
+
+    def _finish_cycle(self, generation: int) -> None:
+        if generation != self._generation:
+            return
+        if self.manual_suppress_seconds > 0:
+            self._manual_suppress_until = max(
+                self._manual_suppress_until,
+                time.monotonic() + self.manual_suppress_seconds)
+        self._pending = False
+        self._active_round = None
+        self._fallback_candidates = []
+        self._fallback_index = 0
+        self._fallback_stage = ""
+        self._active_generation = 0
+        self._active_reason = ""
+
+    def _finish_round_exhausted(self, selection_round: SelectionRound,
+                                reason: str) -> None:
+        failed = selection_round.failed_paths()
+        self._throttled_log(
+            logging.ERROR, "all-candidates-failed",
+            "All %d wallpaper candidate(s) in this round failed (trigger=%s, "
+            "source=%s order=%s); keeping playlist state and trying fallback "
+            "chain. Failed: %s", selection_round.attempts, reason,
+            self.engine.settings.source, self.engine.settings.order,
+            ", ".join(failed) if failed else "(none)")
+        self._active_round = None
+        self._start_fallback(self._generation, reason,
+                             exclude_paths=failed)
+
+    # -- all-invalid fallback chain ----------------------------------------
+
+    def _start_fallback(self, generation: int, reason: str,
+                        exclude_paths: Sequence[str] = ()) -> None:
+        if self._shutting_down or generation != self._generation:
+            return
+        self._fallback_candidates = collect_fallback_candidates(
+            self.fallback_default_paths,
+            self.fallback_builtin_dirs,
+            content_type_fn=self.engine.content_type_fn,
+            exclude_paths=exclude_paths,
+        )
+        self._fallback_index = 0
+        self._fallback_generation = generation
+        self._fallback_reason = reason
+        self._fallback_epoch = self.engine.epoch
+        self._fallback_stage = "candidates"
+        self._throttled_log(
+            logging.WARNING, "fallback-start",
+            "Playlist has no usable candidate or all candidates failed "
+            "(empty pool or invalid files; trigger=%s, source=%s order=%s); "
+            "trying fallback chain: %d default/built-in image(s), then "
+            "generated black PNG", reason, self.engine.settings.source,
+            self.engine.settings.order, len(self._fallback_candidates))
+        self._start_next_fallback_attempt()
+
+    def _start_next_fallback_attempt(self) -> None:
+        generation = self._fallback_generation
+        if self._shutting_down or generation != self._generation:
+            return
+        if self._fallback_epoch != self.engine.epoch:
+            LOG.info("Configuration changed during fallback; aborting "
+                     "fallback chain")
+            self._finish_cycle(generation)
+            return
+        if self._fallback_stage != "candidates":
+            self._finish_cycle(generation)
+            return
+        if self._fallback_index < len(self._fallback_candidates):
+            media = self._fallback_candidates[self._fallback_index]
+            self._fallback_index += 1
+            self._begin_self_apply(media)
+            LOG.debug("Trying fallback candidate %d/%d: %s",
+                      self._fallback_index, len(self._fallback_candidates),
+                      media.path)
+            self._invoke_fallback_switch(generation, media, is_black=False)
+            return
+
+        # All default/built-in candidates failed: generate and apply black PNG.
+        self._fallback_stage = "black"
+        black_path = ensure_black_png(
+            self.black_cache_dir, self.engine.content_type_fn)
+        if not black_path:
+            self._throttled_log(
+                logging.ERROR, "fallback-black-generate-failed",
+                "Fallback chain failed: could not generate pure black PNG in "
+                "%s; keeping current wallpaper", self.black_cache_dir)
+            self._finish_cycle(generation)
+            return
+        media = MediaFile(path=os.path.realpath(black_path),
+                          kind=MEDIA_KIND_IMAGE, content_type="image/png")
+        self._begin_self_apply(media)
+        LOG.debug("Trying generated black fallback PNG: %s", media.path)
+        self._invoke_fallback_switch(generation, media, is_black=True)
+
+    def _invoke_fallback_switch(self, generation: int, media: MediaFile,
+                                is_black: bool) -> None:
+        handled = {"done": False}
+
+        def callback(ok: bool, detail: str) -> None:
+            handled["done"] = True
+            self._on_fallback_attempt_done(generation, media, ok, detail,
+                                           is_black)
+
+        try:
+            self.switcher.switch(media, callback)
+        except Exception as exc:
+            LOG.exception("Unexpected error while starting fallback switch: "
+                          "%s", exc)
+            if not handled["done"]:
+                self._on_fallback_attempt_done(
+                    generation, media, False,
+                    "internal error: %s" % exc, is_black)
+
+    def _on_fallback_attempt_done(self, generation: int, media: MediaFile,
+                                  ok: bool, detail: str,
+                                  is_black: bool) -> None:
+        if generation != self._generation:
+            LOG.debug("Ignoring stale fallback result for %s", media.path)
+            return
+        if self._shutting_down:
+            self._finish_cycle(generation)
+            return
+        if ok:
+            self._throttled_log(
+                logging.INFO, "fallback-success",
+                "Applied fallback wallpaper: type=%s file=%s (%s)",
+                media.kind, media.path, detail)
+            self._finish_cycle(generation)
+            return
+        if is_black:
+            self._throttled_log(
+                logging.ERROR, "fallback-all-failed",
+                "Fallback chain exhausted: black PNG %s could not be applied: "
+                "%s; keeping current wallpaper and playlist state",
+                media.path, detail)
+            self._finish_cycle(generation)
+            return
+        LOG.debug("Fallback candidate failed: %s: %s", media.path, detail)
+        if self._fallback_epoch != self.engine.epoch:
+            LOG.info("Configuration changed during fallback; aborting "
+                     "fallback chain")
+            self._finish_cycle(generation)
+            return
+        self._start_next_fallback_attempt()
+
+
+# ---------------------------------------------------------------------------
+# CLI entry point
+# ---------------------------------------------------------------------------
+
+def setup_logging(debug: bool = False) -> None:
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(logging.Formatter(
+        "[%(asctime)s] %(levelname)s %(name)s: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S"))
+    logger = logging.getLogger(APP_NAME)
+    logger.handlers[:] = [handler]
+    logger.setLevel(logging.DEBUG if debug else logging.INFO)
+    logger.propagate = False
+
+
+def build_argument_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=APP_NAME,
+        description="GXDE wallpaper slideshow scheduler plugin "
+                    "(launched and supervised by gxde-daemon-manager).",
+    )
+    parser.add_argument(
+        "--version", action="version",
+        version="%(prog)s " + __version__)
+    parser.add_argument(
+        "--debug", action="store_true",
+        help="enable debug logging (also GXDE_WALLPAPER_SLIDESHOW_DEBUG=1)")
+    parser.add_argument(
+        "--dry-run", action="store_true",
+        help="select wallpapers and persist state without switching "
+             "(also GXDE_WALLPAPER_SLIDESHOW_DRY_RUN=1)")
+    parser.add_argument(
+        "--config-dir", default=None,
+        help="override chooser config directory "
+             "(also GXDE_WALLPAPER_SLIDESHOW_CONFIG_DIR)")
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = build_argument_parser().parse_args(argv)
+    debug = args.debug or _env_truthy("GXDE_WALLPAPER_SLIDESHOW_DEBUG")
+    setup_logging(debug)
+
+    try:
+        _Gio, GLib = _ensure_gi()
+    except Exception as exc:
+        LOG.error("PyGObject with Gio/GLib is required (python3-gi): %s", exc)
+        return 1
+
+    dry_run = args.dry_run or _env_truthy("GXDE_WALLPAPER_SLIDESHOW_DRY_RUN")
+    config_dir = (os.path.abspath(os.path.expanduser(args.config_dir))
+                  if args.config_dir else default_config_dir())
+    system_dirs = default_system_wallpaper_dirs()
+    custom_dir = default_custom_wallpapers_dir()
+    runtime_dir = default_runtime_dir()
+    fallback_default_paths = default_fallback_paths()
+    fallback_builtin_dirs = default_builtin_wallpaper_dirs()
+    black_cache_dir = default_black_cache_dir()
+    dynamic_wallpaper_paths = default_dynamic_wallpaper_paths()
+    debounce_ms = _env_int(
+        "GXDE_WALLPAPER_SLIDESHOW_DEBOUNCE_MS",
+        DEFAULT_DEBOUNCE_MS, 10, 5000)
+    video_event_ttl_ms = _env_int(
+        "GXDE_WALLPAPER_SLIDESHOW_VIDEO_EVENT_TTL_MS",
+        int(DEFAULT_VIDEO_SELF_EVENT_TTL_SECONDS * 1000), 0, 600000)
+
+    try:
+        policy_source = create_policy_source()
+    except SchemaUnavailableError as exc:
+        LOG.error("%s; exiting (install the appearance GSettings schema, or "
+                  "set GXDE_WALLPAPER_SLIDESHOW_POLICY only for testing)", exc)
+        return 1
+    except Exception as exc:
+        LOG.error("Failed to initialize slideshow policy source: %s; exiting",
+                  exc)
+        return 1
+
+    appearance_settings = open_appearance_settings()
+
+    LOG.info("Configuration: config_dir=%s custom_dir=%s system_dirs=%s "
+             "runtime_dir=%s policy_source=%s dry_run=%s "
+             "fallback_defaults=%s fallback_builtin_dirs=%s black_cache_dir=%s "
+             "dynamic_wallpaper_paths=%s manual_static_monitor=%s",
+             config_dir, custom_dir, list(system_dirs), runtime_dir,
+             type(policy_source).__name__, dry_run,
+             list(fallback_default_paths), list(fallback_builtin_dirs),
+             black_cache_dir, list(dynamic_wallpaper_paths),
+             appearance_settings is not None)
+
+    engine = SlideshowEngine(
+        config_dir,
+        system_dirs=system_dirs,
+        custom_dir=custom_dir,
+    )
+    switcher = None
+    if not dry_run:
+        switcher = WallpaperSwitcher()
+    daemon = SlideshowDaemon(
+        engine,
+        policy_source,
+        switcher=switcher,
+        dry_run=dry_run,
+        runtime_dir=runtime_dir,
+        debounce_ms=debounce_ms,
+        fallback_default_paths=fallback_default_paths,
+        fallback_builtin_dirs=fallback_builtin_dirs,
+        black_cache_dir=black_cache_dir,
+        appearance_settings=appearance_settings,
+        dynamic_wallpaper_paths=dynamic_wallpaper_paths,
+        video_self_event_ttl_seconds=video_event_ttl_ms / 1000.0,
+    )
+
+    loop = GLib.MainLoop()
+
+    def install_signal_handler(signum: int) -> None:
+        def handler(*_args) -> bool:
+            LOG.info("Received signal %d; stopping wallpaper slideshow", signum)
+            daemon.stop()
+            loop.quit()
+            return False
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signum, handler, None)
+
+    install_signal_handler(signal.SIGTERM)
+    install_signal_handler(signal.SIGINT)
+
+    try:
+        daemon.start()
+    except Exception:
+        LOG.exception("Failed to start wallpaper slideshow daemon")
+        daemon.stop()
+        return 1
+
+    try:
+        loop.run()
+    except KeyboardInterrupt:
+        LOG.info("Interrupted; stopping wallpaper slideshow")
+    finally:
+        daemon.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

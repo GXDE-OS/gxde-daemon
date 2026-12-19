@@ -1,3 +1,64 @@
+gxde-daemon (1.3.24) UNRELEASED; urgency=medium
+
+  [ shenmo ]
+  * 新增 wallpaper-slideshow 插件：读取 gxde-wallpaper-chooser 的
+    slideshow.json 与 categories.json/folders.json，按
+    all/system/custom/category:<name>/dir:<path> 来源与
+    random/sequential/reverse 顺序轮播图片和视频；支持秒数/login/wakeup
+    间隔策略、配置防抖热重载与 slideshow-state.json 状态持久化
+  * 轮播切换优先调用桌面面板的 transient 方法
+    （SetWallpaperTransient / SetDynamicWallpaperTransient），避免把图片和
+    视频拷入自定义壁纸库造成磁盘膨胀；transient 不可用时静态图回退
+    deepin-daemon Appearance.Set + GSettings background-uris[0]，视频回退
+    面板 SetDynamicWallpaper（旧面板会拷贝入库并记录告警）
+  * 失效项健壮性：池解析过滤不存在/不可读/非普通文件/伪扩展名或内容非
+    image|video 的条目且不删除用户文件；空池不破坏轮播状态并进入回退链；
+    单次应用失败时在同一轮内继续尝试下一个候选（最多 len(pool) 次），
+    顺序/倒序推进 last_file、随机记入 showed，成功项才写入状态，全部失败
+    记录错误、保持/恢复原状态后进入回退链
+  * 全部失效回退链：空池或全部候选失败时依次尝试默认壁纸
+    （default_background.jpg / desktop.jpg）、按 canonical 路径排序的自带
+    壁纸目录（仅有效图片，逐个 apply），仍失败则生成纯黑 PNG 到
+    $XDG_CACHE_HOME/GXDE/gxde-wallpaper-slideshow/fallback-black.png 并走
+    transient apply；回退不覆盖轮播状态，池告警/回退日志限频
+  * 手动壁纸交互：监听 background-uris 与 dde-file-manager/dynamicWallpaper
+    变化并排除自身 apply 事件；手动项在池内时更新 last_file/showed，秒数策略
+    重置完整定时，login/wakeup 不设定时器；池外只重置计时，轮播继续
+  * 100MiB 规则：插件不拷贝文件，fallback black 仅写缓存并优先 transient
+    （不进 custom-wallpapers）；>=100MiB 文件直接引用原文件由面板/chooser/
+    daemon 实现
+  * 修复手动重选此前轮播播放过的壁纸被误判为自身事件：移除永久路径拉黑；
+    图片仅在切换/自应用抑制窗口内忽略，视频保留约 5s 自身路径 TTL 覆盖
+    面板异步写 dynamicWallpaper；窗口/TTL 结束后重选同路径仍识别为手动
+  * dynamicWallpaper 路径兼容：写入方（面板/chooser/FileUtils）实际写
+    ~/.config/GXDE/dde-file-manager/dynamicWallpaper；插件同时监听
+    $HOME/.config 与 $XDG_CONFIG_HOME 两处（去重、缺目录自动创建、读取
+    有效且较新的视频），显式测试环境变量仍优先
+  * 保留目录过滤对齐 chooser：folders/categories 目录与 dir: 来源跳过
+    /、$HOME、~/.config、XDG config/data、系统壁纸根、custom-wallpapers
+    及其祖先并限频告警；显式单个文件仍收录；all 不再经 folders/categories
+    重复扫描 system/custom
+  * 测试稳定性：subprocess 测试改为等待就绪目录；README 补充手动相同
+    壁纸、抑制窗口与重选语义
+  * 方案 A：轮播开启（秒数/login/wakeup）时手动设置壁纸自动加入当前来源——
+    来源 category 时优先把原始文件路径加入该分类（写 categories.json；同路径
+    或同文件名+大小+MD5 去重，同名不同内容保留两者、不替换）；来源 dir 时
+    原文件已在文件夹则不操作、外部文件 <100MiB 复制进文件夹、>=100MiB 在
+    文件夹内建指向原始文件的软链接（绝不链接 custom-wallpapers 缓存；重名
+    加 " (N)" 后缀；文件名+大小→MD5 去重，绝不覆盖）；来源 all/system/custom
+    或轮播关闭不自动加入；不自动创建未命名分类，分类仍可手动改名；加入后用
+    实际池内路径更新 last_file/showed 并重排计时
+  * 读取 chooser/panel/FileUtils 写入的原始路径标记
+    lastWallpaperSource.json（HOME/.config 与 XDG 双路径、显式测试变量优先）；
+    仅当标记与当前壁纸内容匹配（同 canonical 或同大小+MD5）时采用，避免把
+    原始文件名/软链接目标落到会被清理的 custom-wallpapers 副本
+  * 新插件由 gxde-daemon-manager 在登录会话监督启动，不占用 D-Bus 名；
+    提供 manifest、debian/install 映射、python3-gi 依赖与独立单元/集成测试
+    （支持 GXDE_WALLPAPER_SLIDESHOW_DRY_RUN 等隔离测试变量）
+  * 顺带修正 debian/control 中 ${python3:Depends} 后缺少逗号的问题
+
+ -- shenmo <shenmo@spark-app.store>  Sat, 19 Dec 2026 18:14:00 +0800
+
 gxde-daemon (1.3.23) UNRELEASED; urgency=medium
 
   [ shenmo ]

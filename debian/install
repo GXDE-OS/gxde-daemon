@@ -11,4 +11,5 @@ k9/edging/* usr/share/gxde-k9/edging/
 k9/disable/* usr/share/gxde-daemon/daemon-k9-conf
 systemd/ etc/
 plugins/dock/data/top.gxde.daemon.dock.service usr/share/dbus-1/services
+plugins/wallpaper-slideshow/gxde-wallpaper-slideshow usr/libexec/gxde-daemon/wallpaper-slideshow/
 manifests/*.json usr/share/gxde-daemon/plugins

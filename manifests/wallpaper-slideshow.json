@@ -1,0 +1,9 @@
+{
+    "name": "wallpaper-slideshow",
+    "description": "Wallpaper slideshow scheduler: images and videos from all/system/custom/category/folder sources with random/sequential/reverse order",
+    "version": "1.0.0",
+    "exec": "/usr/libexec/gxde-daemon/wallpaper-slideshow/gxde-wallpaper-slideshow",
+    "maintainer": "shenmo <shenmo@spark-app.store>",
+    "restart": true,
+    "resident": false
+}

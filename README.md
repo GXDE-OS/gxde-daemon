@@ -160,3 +160,112 @@ misc/plugins/audio-control.json     usr/share/gxde-daemon/plugins/
 | power             | `top.gxde.power`             | `com.gxde.daemon.power`                   | System  |
 | fake-license      | `com.deepin.license`         | —                                         | System  |
 | dock              | `top.gxde.daemon.dock`              | —   | Session |
+| wallpaper-slideshow | —                          | —                                         | Session |
+
+### wallpaper-slideshow 插件
+
+`wallpaper-slideshow` 是无可执行 D-Bus 名的会话调度插件（manifest：
+`manifests/wallpaper-slideshow.json`），由 `gxde-daemon-manager` 在登录会话监督启动，
+可执行文件为 `/usr/libexec/gxde-daemon/wallpaper-slideshow/gxde-wallpaper-slideshow`。
+它读取 `gxde-wallpaper-chooser` 的配置并负责高级壁纸轮播调度：
+
+- 配置目录 `$XDG_CONFIG_HOME/GXDE/gxde-wallpaper-chooser/`（默认 `~/.config`）：
+  - `slideshow.json`：`{"version":1,"source":"all|system|custom|category:<name>|dir:<abs-path>","order":"random|sequential|reverse"}`；缺省/非法回退 `all` / `random`。
+  - `categories.json` / `folders.json`：与 chooser 相同的格式。
+  - `slideshow-state.json`：插件写入的轮播状态（`version/source/order/last_change/last_file/showed`），原子写入；`source`/`order` 与配置不一致时重置 `showed`/`last_file`。
+- 轮播池（图片与视频混合，按 GIO 内容类型校验、canonical 路径去重并升序排序）：
+  `all`（系统壁纸目录 + 自定义壁纸库 + 全部分类 + 全部文件夹来源）、
+  `system`（`/usr/share/wallpapers/deepin`、`/usr/share/wallpapers/gxde`）、
+  `custom`（`$XDG_CONFIG_HOME/deepin/dde-daemon/appearance/custom-wallpapers`）、
+  `category:<name>`、`dir:<abs-path>`。解析时过滤不存在、不可读、非普通文件、扩展名
+  不支持或 GIO 内容类型非 `image/*`/`video/*` 的条目（伪扩展名/损坏文件），不删除任何
+  用户文件；缺失/空池时记录告警并进入下方「全部失效回退链」，不切换用户池内文件、不改
+  轮播状态。与 chooser 的保留目录规则对齐：`folders.json`、分类里的目录以及 `dir:`
+  来源若等于/位于系统壁纸根、自定义壁纸库，或等于/位于保护锚点（`$HOME`、
+  `$HOME/.config`、当前 `XDG_CONFIG_HOME`/`XDG_DATA_HOME`）及这些根/锚点的祖先
+  （如 `/`、`/usr/share`），一律跳过并限频告警，避免旧数据触发全盘遍历；`all` 不再经
+  folders/categories 重复扫描这些目录（`system`/`custom` 仍按原逻辑显式扫描）。分类/
+  文件夹列表中**显式指定的单个文件路径**（即使在系统/自定义目录内）仍按文件收录，不递归。
+- 播放顺序：`sequential`（升序回绕）、`reverse`（降序回绕）、`random`（一轮内不重复，
+  全部展示后重置 `showed` 并尽量避免与上一张立即重复）。
+- 间隔策略：GSettings `com.deepin.dde.appearance` 的 `wallpaper-slideshow`
+  （`""` 关闭 / 秒数 / `login` / `wakeup`）；配置变化经 `Gio.FileMonitor` 防抖热重载，
+  源/序变化重置状态并重排定时器。
+- 切换路径（优先不落库的 transient 方法，避免轮播把图片/视频拷入自定义壁纸库）：
+  - 静态图片：先尽力 `SetDynamicWallpaperTransient("")` 停视频（方法不存在/失败时回退
+    `SetDynamicWallpaper("")`），再调用桌面面板 `SetWallpaperTransient(path)`；
+  - 视频：调用桌面面板 `SetDynamicWallpaperTransient(path)`；
+  - 回退：`SetWallpaperTransient` 失败/不存在时回退 deepin-daemon
+    `com.deepin.daemon.Appearance.Set("background", file:// URI)`，再失败则写 GSettings
+    `background-uris[0]`（保留其它工作区；不再回退到会无限拷贝的面板 `SetWallpaper`）；
+    `SetDynamicWallpaperTransient` 失败/不存在时回退面板 `SetDynamicWallpaper(path)`
+    （旧面板会拷贝入库，插件记录 warning）。视频由面板自行处理异步解码失败回退；插件只按
+    面板返回值/错误判定成败，不额外等待播放状态。
+- 失效项与失败回退：单次应用失败（解析后文件消失、面板返回 `false`、D-Bus 错误等）不会
+  卡住或无限重试，而是继续尝试本轮下一个候选，最多尝试池大小（`len(pool)`）次。
+  顺序/倒序推进 `last_file` 跳过失败项；随机把失败项记入 `showed` 避免本轮反复；成功项
+  按契约写入 `slideshow-state.json`。若本轮全部失败，则记录错误（限频）、保持/恢复原
+  状态并进入「全部失效回退链」；后续池解析会自然过滤仍无效的文件。
+- 全部失效回退链（一次切换尝试全部失败或空池时触发，不修改 `last_file`/`showed` 等轮播
+  进度，文件恢复后继续原播放列表；池告警与回退日志限频约 60 秒，避免每 tick 刷屏）：
+  1. 先尝试默认壁纸 `/usr/share/backgrounds/default_background.jpg`（兼容
+     `/usr/share/wallpapers/deepin/desktop.jpg`），校验为有效图片后走静态 apply
+     （transient 优先），成功即停；
+  2. 默认均失效时，按 canonical 路径升序枚举自带壁纸目录
+     `/usr/share/wallpapers`、`/usr/local/share/wallpapers`、
+     `/usr/share/backgrounds`、`/usr/local/share/backgrounds` 以及 XDG data 目录下的
+     `wallpapers`/`backgrounds`（仅有效图片），逐个尝试 apply，首个成功即停；
+  3. 仍全部失败时，在 `$XDG_CACHE_HOME/GXDE/gxde-wallpaper-slideshow/fallback-black.png`
+     （默认 `~/.cache/...`，目录自动创建，原子写/损坏可重生成）生成 1x1 纯黑 PNG 并走
+     静态 apply（transient 优先）；若 apply 也失败仅记录错误日志。
+- 手动设置壁纸交互：插件监听 GSettings `background-uris` 变化（手动静态图）与
+  `dynamicWallpaper` 文件变化（手动视频）。写入方（桌面面板/chooser/FileUtils）实际写
+  `$HOME/.config/GXDE/dde-file-manager/dynamicWallpaper`；插件兼容 XDG 重定向，同时
+  监听 `$HOME/.config/.../dynamicWallpaper` 与
+  `$XDG_CONFIG_HOME/GXDE/dde-file-manager/dynamicWallpaper`（去重；两处都存在时取有效
+  且配置较新的视频；目录不存在会自动创建，以便未来创建文件也能捕获；显式
+  `GXDE_WALLPAPER_SLIDESHOW_DYNAMIC_WALLPAPER_FILE` 仍优先）。自身 apply 引起的
+  事件通过「切换进行中 + 约 2s 抑制窗口」排除；视频另保留约 5s 的自身路径 TTL（可配）
+  以覆盖面板异步写 `dynamicWallpaper`，TTL 到期后同路径手动变更同样会被识别；图片不
+  做永久路径拉黑，抑制窗口结束后手动重选此前播放过的图片会被识别为手动变更。
+  检测到外部手动设置后，读取当前实际壁纸（`dynamicWallpaper` 存在有效视频则视频，否则
+  `background-uris[0]`）。**方案 A 自动加入**（仅轮播开启，即策略为秒数/login/wakeup）：
+  - 来源 `category:<name>`：优先采用原始路径标记中的原始文件路径（需与当前壁纸内容
+    一致，否则回退当前路径），直接加入该分类并原子写 `categories.json`；分类/池中已有
+    同路径，或存在同文件名+同大小+同 MD5 的条目时不重复加入；同名不同内容保留两者、
+    绝不替换已有文件；分类目录或当前池已包含该文件时视为已在池中。
+  - 来源 `dir:<folder>`：原文件本来就在目标文件夹内（含子目录）时不操作；外部文件
+    < 100 MiB 复制一份进文件夹（自包含）；>= 100 MiB 在文件夹内建立指向**原始文件**
+    的软链接（不复制大文件，绝不链接 `custom-wallpapers` 缓存；缓存文件 >=100 MiB 时
+    跳过并告警）；重名依次加 ` (1)`、` (2)` 等后缀，按「文件名+大小→MD5」去重，绝不
+    覆盖已有不同内容文件；复制/链接失败只告警、不阻断手动壁纸与计时。
+  - 来源 `all`/`system`/`custom` 或轮播关闭：不自动加入（`all`/`custom` 下手动小文件
+    已在 `custom-wallpapers` 中自然入池）。不自动创建「未命名分类」；分类仍由用户
+    新建/重命名/删除；已打开的 chooser 窗口可能需重新打开才能看到插件新增的分类/
+    文件夹条目（配置已写盘）。
+  - 自动加入成功或已存在后，用实际加入/已有的池内 canonical 路径更新轮播状态
+    （`sequential`/`reverse` 更新 `last_file`，`random` 加入 `showed` 并更新
+    `last_file`）再重排计时；加入失败/跳过则回退原逻辑（当前路径在池内则更新状态，
+    否则只重排计时）。轮播不停止，下次触发按播放列表继续/覆盖。
+  - 原始路径标记：chooser/panel/FileUtils 手动设置桌面壁纸时写
+    `$HOME/.config/GXDE/dde-file-manager/lastWallpaperSource.json`（JSON：
+    `version/path/kind/updated`；锁屏/纯色/transient 不写）；插件同时兼容读取
+    `$XDG_CONFIG_HOME` 下的同名文件，显式
+    `GXDE_WALLPAPER_SLIDESHOW_MANUAL_SOURCE_FILE` 优先。只有标记路径存在、类型与当前
+    一致且内容与当前壁纸匹配（同 canonical 或同大小+MD5）才采用，否则回退当前路径；
+    标记不写入 `custom-wallpapers`、不参与 retention。
+  - 注意：手动设置与当前壁纸**完全相同**时 GSettings/文件可能不产生变化事件，因此不会
+    触发手动处理；切换/自应用抑制窗口内的手动设置也可能被忽略。
+- 100MiB 规则：插件自身不拷贝任何壁纸/视频文件；静态切换优先 `SetWallpaperTransient`，
+  回退 `Appearance.Set` 的 Prepare 仅保留少量上限；`fallback-black.png` 只写入缓存目录
+  并走 transient，不进 `custom-wallpapers`。`>=100MiB` 文件不复制到
+  `custom-wallpapers`、直接引用原文件由桌面面板/chooser/daemon 实现；方案 A 复制进
+  `dir:` 文件夹时同样以 100 MiB 为界：`<100MiB` 复制、`>=100MiB` 软链接，且缓存文件
+  绝不作为链接目标。
+- 测试/调试：`GXDE_WALLPAPER_SLIDESHOW_DRY_RUN=1` 只选片并持久化状态、不实际切换；
+  `GXDE_WALLPAPER_SLIDESHOW_CONFIG_DIR`（配置目录）、`..._POLICY`（策略覆盖）、
+  `..._RUNTIME_DIR`（login marker 目录）、`..._CUSTOM_WALLPAPERS_DIR`、
+  `..._SYSTEM_DIRS`、`..._DEFAULT_WALLPAPERS`、`..._BUILTIN_DIRS`、`..._CACHE_DIR`、
+  `..._DYNAMIC_WALLPAPER_FILE`、`..._MANUAL_SOURCE_FILE`、
+  `..._VIDEO_EVENT_TTL_MS` 等环境变量便于隔离集成测试；单元测试见
+  `plugins/wallpaper-slideshow/test_wallpaper_slideshow.py`。
