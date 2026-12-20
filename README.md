@@ -170,7 +170,7 @@ misc/plugins/audio-control.json     usr/share/gxde-daemon/plugins/
 它读取 `gxde-wallpaper-chooser` 的配置并负责高级壁纸轮播调度：
 
 - 配置目录 `$XDG_CONFIG_HOME/GXDE/gxde-wallpaper-chooser/`（默认 `~/.config`）：
-  - `slideshow.json`：`{"version":1,"source":"all|system|custom|category:<name>|dir:<abs-path>","order":"random|sequential|reverse"}`；缺省/非法回退 `all` / `random`。
+  - `slideshow.json`：`{"version":1,"source":"all|system|custom|category:<name>|dir:<abs-path>","order":"random|sequential|reverse","lockFollow":false}`；缺省/非法回退 `all` / `random` / `false`。
   - `categories.json` / `folders.json`：与 chooser 相同的格式。
   - `slideshow-state.json`：插件写入的轮播状态（`version/source/order/last_change/last_file/showed`），原子写入；`source`/`order` 与配置不一致时重置 `showed`/`last_file`。
 - 轮播池（图片与视频混合，按 GIO 内容类型校验、canonical 路径去重并升序排序）：
@@ -256,6 +256,25 @@ misc/plugins/audio-control.json     usr/share/gxde-daemon/plugins/
     标记不写入 `custom-wallpapers`、不参与 retention。
   - 注意：手动设置与当前壁纸**完全相同**时 GSettings/文件可能不产生变化事件，因此不会
     触发手动处理；切换/自应用抑制窗口内的手动设置也可能被忽略。
+- **锁屏跟随轮播（`lockFollow`，默认关）**：开启后，轮播（以及手动设置桌面静态图、
+  插件启动/开关打开时的当前静态图、全部失效回退中的静态图）会把锁屏壁纸同步为当前
+  静态图，优先调用 gxde-lock 2.x 的 `top.gxde.Lock.SetLockWallpaperOverride`（保存
+  `~/.local/share/gxde-lock/lock-wallpaper-override` 并转发 gxdm 登录界面），
+  不可用/调用失败时回退 `top.gxde.DisplayManager`。
+  - **视频壁纸不跟随**：切到视频时锁屏保持上一张静态图；从视频切回静态图时再同步。
+  - **手动设置锁屏壁纸会关闭跟随**：插件监听
+    `~/.local/share/gxde-lock/lock-wallpaper-override` 变化，并在每次切换前/同步前
+    比对上次同步记录的 MD5；发现内容不一致或文件被删除即把 `slideshow.json` 的
+    `lockFollow` 写回 `false`、清除跟随记录并保留手动锁屏。chooser 手动设置锁屏时也会
+    立即把 `lockFollow` 置为 `false`。旧 gxdm-only 回退路径的覆盖文件用户不可读，
+    该环境无法检测手动锁屏变更。
+  - 关闭跟随：停止同步并删除跟随记录，锁屏保持当前图不动；重新开启会立即用当前静态
+    桌面图覆盖锁屏。
+  - 跟随记录保存在 `$XDG_CONFIG_HOME/GXDE/gxde-wallpaper-chooser/lock-follow-state.json`
+    （`image/synced_hash/via/updated`，插件内部用），不写入 `slideshow-state.json`；
+    切换 `lockFollow` 不会重置 `last_file`/`showed` 或重排定时器。
+  - gxde-lock 在保存用户锁屏覆盖时会转发给 gxdm，因此**登录界面壁纸也会随跟随变化**。
+    锁屏无法播放视频，视频只影响桌面。
 - 100MiB 规则：插件自身不拷贝任何壁纸/视频文件；静态切换优先 `SetWallpaperTransient`，
   回退 `Appearance.Set` 的 Prepare 仅保留少量上限；`fallback-black.png` 只写入缓存目录
   并走 transient，不进 `custom-wallpapers`。`>=100MiB` 文件不复制到
@@ -267,5 +286,5 @@ misc/plugins/audio-control.json     usr/share/gxde-daemon/plugins/
   `..._RUNTIME_DIR`（login marker 目录）、`..._CUSTOM_WALLPAPERS_DIR`、
   `..._SYSTEM_DIRS`、`..._DEFAULT_WALLPAPERS`、`..._BUILTIN_DIRS`、`..._CACHE_DIR`、
   `..._DYNAMIC_WALLPAPER_FILE`、`..._MANUAL_SOURCE_FILE`、
-  `..._VIDEO_EVENT_TTL_MS` 等环境变量便于隔离集成测试；单元测试见
+  `..._LOCK_OVERRIDE_FILE`、`..._VIDEO_EVENT_TTL_MS` 等环境变量便于隔离集成测试；单元测试见
   `plugins/wallpaper-slideshow/test_wallpaper_slideshow.py`。

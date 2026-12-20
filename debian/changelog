@@ -1,3 +1,23 @@
+gxde-daemon (1.3.25) UNRELEASED; urgency=medium
+
+  [ shenmo ]
+  * feat: wallpaper-slideshow 新增「锁屏跟随轮播」：slideshow.json 增加
+    lockFollow（默认 false）。开启后每次切到静态壁纸（含手动设置桌面静态图、
+    配置启用时同步当前图、回退静态图）都会经 gxde-lock 2.x 的
+    top.gxde.Lock.SetLockWallpaperOverride 把锁屏设为同一张图（不可用/失败时
+    回退 top.gxde.DisplayManager）；切到视频壁纸不跟随，锁屏保持上一张静态图；
+    锁屏跟随关闭时不触碰锁屏
+  * feat: 手动设置锁屏壁纸时自动关闭跟随：监听 gxde-lock override 文件
+    (~/.local/share/gxde-lock/lock-wallpaper-override) 与每次切换前校验，
+    发现内容与上次同步不一致（手动换图或清除）即把 slideshow.json 的
+    lockFollow 写回 false 并保留手动锁屏，不再覆盖
+  * fix: 切换 lockFollow 不再重置 last_file/showed 或重排轮播定时器
+  * docs: README/注释补充 lockFollow、lock-follow-state.json 与测试变量
+    GXDE_WALLPAPER_SLIDESHOW_LOCK_OVERRIDE_FILE；补充单测覆盖同步/视频跳过/
+    手动锁屏关闭跟随/清除/失败重试/开关切换/启动同步
+
+ -- shenmo <shenmo@spark-app.store>  Sun, 20 Dec 2026 19:30:00 +0800
+
 gxde-daemon (1.3.24) UNRELEASED; urgency=medium
 
   [ shenmo ]

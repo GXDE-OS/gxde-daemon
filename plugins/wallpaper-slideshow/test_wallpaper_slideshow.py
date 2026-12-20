@@ -253,6 +253,36 @@ class FakeSwitcher:
         self.cancel_count += 1
 
 
+class FakeLockSyncer:
+    """Fake lock-screen syncer that optionally copies the image to override."""
+
+    def __init__(self, override_path=None, results=None,
+                 copy_to_override=True):
+        self.override_path = override_path
+        self.results = list(results or [])
+        self.copy_to_override = copy_to_override
+        self.calls = []
+        self.cancel_count = 0
+
+    def sync(self, image_path, callback):
+        self.calls.append(image_path)
+        if self.results:
+            ok, detail = self.results.pop(0)
+        else:
+            ok, detail = True, "top.gxde.Lock"
+        if ok and self.override_path and self.copy_to_override:
+            try:
+                os.makedirs(os.path.dirname(self.override_path),
+                            exist_ok=True)
+                shutil.copyfile(image_path, self.override_path)
+            except OSError:
+                pass
+        callback(ok, detail)
+
+    def cancel_pending(self):
+        self.cancel_count += 1
+
+
 class FakeLoginWatcher:
     def __init__(self, subscribed=True):
         self.subscribed = subscribed
@@ -374,10 +404,13 @@ class BaseCase(unittest.TestCase):
         return write_bytes(self.path(relative),
                            TINY_PNG if data is None else data)
 
-    def write_settings(self, config_dir, source, order="sequential"):
+    def write_settings(self, config_dir, source, order="sequential",
+                       lock_follow=None):
         os.makedirs(config_dir, exist_ok=True)
-        return write_json(os.path.join(config_dir, "slideshow.json"),
-                          {"version": 1, "source": source, "order": order})
+        payload = {"version": 1, "source": source, "order": order}
+        if lock_follow is not None:
+            payload["lockFollow"] = lock_follow
+        return write_json(os.path.join(config_dir, "slideshow.json"), payload)
 
     def write_categories(self, config_dir, categories):
         os.makedirs(config_dir, exist_ok=True)
@@ -512,6 +545,31 @@ class ConfigParsingTests(BaseCase):
         settings = WPS.load_slideshow_settings(config)
         self.assertEqual(settings,
                          WPS.SlideshowSettings("category:cat", "reverse"))
+
+    def test_load_slideshow_settings_lock_follow(self):
+        config = self.path("config")
+        write_json(os.path.join(config, "slideshow.json"),
+                   {"version": 1, "source": "all", "order": "random",
+                    "lockFollow": True})
+        settings = WPS.load_slideshow_settings(config)
+        self.assertTrue(settings.lock_follow)
+
+        # Missing defaults to false; invalid types fall back to false with a
+        # warning while source/order remain valid.
+        for raw in ({"version": 1, "source": "custom", "order": "reverse"},
+                    {"version": 1, "source": "custom", "order": "reverse",
+                     "lockFollow": "yes"},
+                    {"version": 1, "source": "custom", "order": "reverse",
+                     "lockFollow": 1}):
+            write_json(os.path.join(config, "slideshow.json"), raw)
+            if "lockFollow" in raw:
+                with self.assertLogs(LOG_NAME, level="WARNING"):
+                    settings = WPS.load_slideshow_settings(config)
+            else:
+                settings = WPS.load_slideshow_settings(config)
+            self.assertFalse(settings.lock_follow)
+            self.assertEqual(settings.source, "custom")
+            self.assertEqual(settings.order, "reverse")
 
     def test_categories_parsing(self):
         config = self.path("config")
@@ -1691,6 +1749,44 @@ class StateAndEngineTests(BaseCase):
         self.assertEqual(engine.next_media(now=11).path,
                          os.path.realpath(self.b))
 
+    def test_engine_reload_lock_follow_toggle_keeps_state(self):
+        self.write_settings(self.config, "dir:" + self.pics, "sequential",
+                            lock_follow=False)
+        engine = self.make_engine()
+        engine.start()
+        engine.next_media(now=10)
+        before = read_json(os.path.join(self.config, "slideshow-state.json"))
+
+        self.write_settings(self.config, "dir:" + self.pics, "sequential",
+                            lock_follow=True)
+        result = engine.reload()
+        self.assertTrue(result.settings_changed)
+        self.assertTrue(result.lock_follow_changed)
+        self.assertFalse(result.previous_lock_follow)
+        self.assertTrue(result.settings.lock_follow)
+        self.assertFalse(result.source_changed)
+        self.assertFalse(result.order_changed)
+        self.assertFalse(result.state_reset)
+        self.assertEqual(
+            read_json(os.path.join(self.config, "slideshow-state.json")),
+            before)
+        self.assertEqual(engine.next_media(now=11).path,
+                         os.path.realpath(self.b))
+
+        # Toggling follow off also leaves the playlist state/round intact.
+        state_before = read_json(os.path.join(
+            self.config, "slideshow-state.json"))
+        self.write_settings(self.config, "dir:" + self.pics, "sequential",
+                            lock_follow=False)
+        result = engine.reload()
+        self.assertTrue(result.lock_follow_changed)
+        self.assertTrue(result.previous_lock_follow)
+        self.assertFalse(result.settings.lock_follow)
+        self.assertFalse(result.state_reset)
+        self.assertEqual(
+            read_json(os.path.join(self.config, "slideshow-state.json")),
+            state_before)
+
     def test_engine_reload_defaults_when_file_removed(self):
         self.write_settings(self.config, "system", "reverse")
         engine = self.make_engine()
@@ -2183,16 +2279,19 @@ class DaemonTests(BaseCase):
                     session_id="session-1", session_fn=None,
                     switcher=None, login_watcher=None, dry_run=False,
                     debounce_ms=40, engine=None,
+                    lock_follow=None,
                     fallback_default_paths=(), fallback_builtin_dirs=(),
                     black_cache_dir=None, fallback_log_interval=0.0,
                     appearance_settings=None, dynamic_wallpaper_path=None,
                     dynamic_wallpaper_paths=None,
                     manual_source_path=None, manual_source_paths=None,
+                    lock_syncer=None, lock_override_path=None,
                     manual_suppress_seconds=0.05, manual_debounce_ms=30,
                     video_self_event_ttl_seconds=(
                         WPS.DEFAULT_VIDEO_SELF_EVENT_TTL_SECONDS)):
         os.makedirs(self.config, exist_ok=True)
-        self.write_settings(self.config, source, order)
+        self.write_settings(self.config, source, order,
+                            lock_follow=lock_follow)
         engine = engine or self.make_engine()
         policy_source = FakePolicySource(policy)
         switcher = switcher if switcher is not None else FakeSwitcher()
@@ -2220,6 +2319,10 @@ class DaemonTests(BaseCase):
                 else self.path("dde-file-manager",
                                "lastWallpaperSource.json")),
             manual_source_paths=manual_source_paths,
+            lock_syncer=lock_syncer,
+            lock_override_path=(
+                lock_override_path if lock_override_path is not None
+                else self.path("gxde-lock", "lock-wallpaper-override")),
             manual_suppress_seconds=manual_suppress_seconds,
             manual_debounce_ms=manual_debounce_ms,
             video_self_event_ttl_seconds=video_self_event_ttl_seconds,
@@ -3645,6 +3748,260 @@ class DaemonTests(BaseCase):
             os.path.realpath(self.a))])
         self.assertEqual(read_json(state_path)["last_file"],
                          os.path.realpath(clip_home))
+
+    # -- lock screen follows slideshow --------------------------------------
+
+    def test_lock_follow_image_syncs_and_video_keeps_previous(self):
+        mixed = self.path("mixed")
+        os.makedirs(mixed, exist_ok=True)
+        image = self.make_pic("mixed/a.png")
+        clip = write_bytes(self.path("mixed/b.mp4"), b"fake-video")
+        content_fn = lambda p: ("video/mp4" if p.endswith(".mp4")
+                                else WPS.default_content_type(p))
+        override = self.path("gxde-lock", "lock-wallpaper-override")
+        syncer = FakeLockSyncer(override_path=override)
+        daemon, _policy, _switcher = self.make_daemon(
+            "dir:" + mixed, "sequential", policy="60",
+            engine=self.make_engine(content_type_fn=content_fn),
+            lock_follow=True, lock_syncer=syncer,
+            lock_override_path=override)
+        daemon.start()
+        daemon.request_switch("manual")
+        self.assertEqual(syncer.calls, [os.path.realpath(image)])
+        self.assertEqual(open(override, "rb").read(),
+                         open(image, "rb").read())
+        lock_state = read_json(os.path.join(
+            self.config, "lock-follow-state.json"))
+        self.assertEqual(lock_state["synced_hash"],
+                         WPS.file_md5(image))
+        self.assertEqual(lock_state["via"], "top.gxde.Lock")
+
+        # Switching to a video does not touch the lock screen; the previous
+        # static image stays.
+        daemon.request_switch("manual")
+        self.assertEqual(daemon.engine.state.last_file,
+                         os.path.realpath(clip))
+        self.assertEqual(syncer.calls, [os.path.realpath(image)])
+        self.assertEqual(open(override, "rb").read(),
+                         open(image, "rb").read())
+
+        # Switching back to a static image syncs it again.
+        daemon.request_switch("manual")
+        self.assertEqual(syncer.calls,
+                         [os.path.realpath(image), os.path.realpath(image)])
+        self.assertEqual(open(override, "rb").read(),
+                         open(image, "rb").read())
+
+    def test_lock_follow_manual_lock_change_disables_follow(self):
+        override = self.path("gxde-lock", "lock-wallpaper-override")
+        syncer = FakeLockSyncer(override_path=override)
+        daemon, _policy, _switcher = self.make_daemon(
+            "dir:" + self.pics, "sequential", policy="60",
+            lock_follow=True, lock_syncer=syncer,
+            lock_override_path=override)
+        daemon.start()
+        daemon.request_switch("manual")
+        self.assertEqual(syncer.calls, [os.path.realpath(self.a)])
+        self.assertTrue(daemon.engine.settings.lock_follow)
+
+        manual_bytes = TINY_PNG + b"manual-lock"
+        write_bytes(override, manual_bytes)
+        self.assertTrue(daemon._check_lock_follow_manual_change())
+        self.assertFalse(daemon.engine.settings.lock_follow)
+        self.assertFalse(read_json(os.path.join(
+            self.config, "slideshow.json")).get("lockFollow", True))
+        self.assertFalse(os.path.exists(os.path.join(
+            self.config, "lock-follow-state.json")))
+        self.assertEqual(open(override, "rb").read(), manual_bytes)
+
+        # Subsequent switches leave the manual lock-screen wallpaper alone.
+        daemon.request_switch("manual")
+        self.assertEqual(syncer.calls, [os.path.realpath(self.a)])
+        self.assertEqual(open(override, "rb").read(), manual_bytes)
+        self.assertFalse(daemon.engine.settings.lock_follow)
+
+    def test_lock_follow_manual_lock_clear_disables_follow(self):
+        override = self.path("gxde-lock", "lock-wallpaper-override")
+        syncer = FakeLockSyncer(override_path=override)
+        daemon, _policy, _switcher = self.make_daemon(
+            "dir:" + self.pics, "sequential", policy="60",
+            lock_follow=True, lock_syncer=syncer,
+            lock_override_path=override)
+        daemon.start()
+        daemon.request_switch("manual")
+        self.assertTrue(os.path.isfile(override))
+        os.unlink(override)
+        self.assertTrue(daemon._check_lock_follow_manual_change())
+        self.assertFalse(daemon.engine.settings.lock_follow)
+        self.assertFalse(os.path.exists(override))
+
+    def test_lock_follow_monitor_detects_manual_lock_change(self):
+        override = self.path("gxde-lock", "lock-wallpaper-override")
+        syncer = FakeLockSyncer(override_path=override)
+        fake_app = FakeAppearanceSettings([
+            WPS.path_to_file_uri(os.path.realpath(self.a))])
+        daemon, _policy, _switcher = self.make_daemon(
+            "dir:" + self.pics, "sequential", policy="60",
+            appearance_settings=fake_app, lock_follow=True,
+            lock_syncer=syncer, lock_override_path=override)
+        daemon.start()
+        self.assertEqual(syncer.calls, [os.path.realpath(self.a)])
+        self.assertTrue(daemon.engine.settings.lock_follow)
+        # Let the monitor see our own sync (it must not disable follow).
+        pump_for(0.4)
+        self.assertTrue(daemon.engine.settings.lock_follow)
+
+        # Externally changing the lock override is detected by the file
+        # monitor and disables follow without touching the manual image.
+        manual_bytes = TINY_PNG + b"external-manual-lock"
+        write_bytes(override, manual_bytes)
+        self.assertTrue(pump_until(
+            lambda: not daemon.engine.settings.lock_follow, timeout=2.0))
+        self.assertFalse(read_json(os.path.join(
+            self.config, "slideshow.json")).get("lockFollow", True))
+        self.assertFalse(os.path.exists(os.path.join(
+            self.config, "lock-follow-state.json")))
+        self.assertEqual(open(override, "rb").read(), manual_bytes)
+
+    def test_lock_follow_manual_static_desktop_syncs_lock(self):
+        override = self.path("gxde-lock", "lock-wallpaper-override")
+        syncer = FakeLockSyncer(override_path=override)
+        fake_app = FakeAppearanceSettings()
+        daemon, _policy, _switcher = self.make_daemon(
+            "dir:" + self.pics, "sequential", policy="60",
+            appearance_settings=fake_app,
+            lock_follow=True, lock_syncer=syncer,
+            lock_override_path=override, manual_debounce_ms=20,
+            manual_suppress_seconds=0.0)
+        daemon.start()
+        daemon.request_switch("manual")
+        self.assertEqual(syncer.calls, [os.path.realpath(self.a)])
+
+        external = self.make_pic("outside/ext.png",
+                                 TINY_PNG + b"external")
+        fake_app.emit_uris([WPS.path_to_file_uri(
+            os.path.realpath(external))])
+        self.assertTrue(pump_until(
+            lambda: syncer.calls and syncer.calls[-1]
+            == os.path.realpath(external), timeout=2.0))
+        self.assertEqual(open(override, "rb").read(),
+                         open(external, "rb").read())
+        self.assertTrue(daemon.engine.settings.lock_follow)
+
+    def test_lock_follow_manual_video_keeps_previous_lock(self):
+        clip = write_bytes(self.path("vids/clip.mp4"), b"fake-video")
+        content_fn = lambda p: ("video/mp4" if p.endswith(".mp4")
+                                else WPS.default_content_type(p))
+        override = self.path("gxde-lock", "lock-wallpaper-override")
+        syncer = FakeLockSyncer(override_path=override)
+        dyn = self.path("dde-file-manager", "dynamicWallpaper")
+        fake_app = FakeAppearanceSettings([
+            WPS.path_to_file_uri(os.path.realpath(self.a))])
+        daemon, _policy, _switcher = self.make_daemon(
+            "dir:" + self.pics, "sequential", policy="60",
+            engine=self.make_engine(content_type_fn=content_fn),
+            appearance_settings=fake_app, dynamic_wallpaper_path=dyn,
+            lock_follow=True, lock_syncer=syncer,
+            lock_override_path=override, manual_debounce_ms=20)
+        daemon.start()
+        # Startup syncs the current static image.
+        self.assertEqual(syncer.calls, [os.path.realpath(self.a)])
+        write_text(dyn, clip)
+        self.assertTrue(pump_until(
+            lambda: daemon.engine.state.last_file
+            == os.path.realpath(self.path("pics/clip.mp4")), timeout=2.0))
+        self.assertEqual(syncer.calls, [os.path.realpath(self.a)])
+        self.assertEqual(open(override, "rb").read(),
+                         open(self.a, "rb").read())
+        self.assertTrue(daemon.engine.settings.lock_follow)
+
+    def test_lock_follow_toggle_syncs_and_keeps_timer(self):
+        override = self.path("gxde-lock", "lock-wallpaper-override")
+        syncer = FakeLockSyncer(override_path=override)
+        fake_app = FakeAppearanceSettings([
+            WPS.path_to_file_uri(os.path.realpath(self.a))])
+        daemon, _policy, _switcher = self.make_daemon(
+            "dir:" + self.pics, "sequential", policy="60",
+            appearance_settings=fake_app, lock_follow=False,
+            lock_syncer=syncer, lock_override_path=override,
+            debounce_ms=40)
+        daemon.start()
+        old_timer = daemon._timer_id
+        self.assertEqual(syncer.calls, [])
+        self.assertTrue(os.path.exists(os.path.join(
+            self.config, "lock-follow-state.json")) is False)
+
+        self.write_settings(self.config, "dir:" + self.pics, "sequential",
+                            lock_follow=True)
+        self.assertTrue(pump_until(
+            lambda: syncer.calls == [os.path.realpath(self.a)],
+            timeout=2.0))
+        self.assertTrue(daemon.engine.settings.lock_follow)
+        self.assertEqual(daemon._timer_id, old_timer)
+        self.assertTrue(os.path.isfile(override))
+        self.assertTrue(os.path.isfile(os.path.join(
+            self.config, "lock-follow-state.json")))
+
+        self.write_settings(self.config, "dir:" + self.pics, "sequential",
+                            lock_follow=False)
+        self.assertTrue(pump_until(
+            lambda: not daemon.engine.settings.lock_follow, timeout=2.0))
+        self.assertFalse(os.path.exists(os.path.join(
+            self.config, "lock-follow-state.json")))
+        self.assertEqual(daemon._timer_id, old_timer)
+        self.assertTrue(daemon.engine.settings.lock_follow is False)
+        self.assertTrue(os.path.isfile(override))
+
+    def test_lock_follow_startup_syncs_current_static(self):
+        override = self.path("gxde-lock", "lock-wallpaper-override")
+        syncer = FakeLockSyncer(override_path=override)
+        fake_app = FakeAppearanceSettings([
+            WPS.path_to_file_uri(os.path.realpath(self.b))])
+        daemon, _policy, _switcher = self.make_daemon(
+            "dir:" + self.pics, "sequential", policy="60",
+            appearance_settings=fake_app, lock_follow=True,
+            lock_syncer=syncer, lock_override_path=override)
+        daemon.start()
+        self.assertEqual(syncer.calls, [os.path.realpath(self.b)])
+        self.assertEqual(open(override, "rb").read(),
+                         open(self.b, "rb").read())
+
+    def test_lock_follow_sync_failure_retries_next_switch(self):
+        override = self.path("gxde-lock", "lock-wallpaper-override")
+        syncer = FakeLockSyncer(
+            override_path=override,
+            results=[(False, "boom"), (True, "top.gxde.Lock")])
+        daemon, _policy, _switcher = self.make_daemon(
+            "dir:" + self.pics, "sequential", policy="60",
+            lock_follow=True, lock_syncer=syncer,
+            lock_override_path=override)
+        daemon.start()
+        daemon.request_switch("manual")
+        self.assertEqual(syncer.calls, [os.path.realpath(self.a)])
+        self.assertTrue(daemon.engine.settings.lock_follow)
+        self.assertFalse(os.path.exists(os.path.join(
+            self.config, "lock-follow-state.json")))
+        self.assertFalse(os.path.exists(override))
+
+        daemon.request_switch("manual")
+        self.assertEqual(syncer.calls,
+                         [os.path.realpath(self.a), os.path.realpath(self.b)])
+        self.assertTrue(os.path.isfile(override))
+        self.assertEqual(open(override, "rb").read(),
+                         open(self.b, "rb").read())
+        self.assertTrue(daemon.engine.settings.lock_follow)
+
+    def test_lock_follow_disabled_does_not_sync(self):
+        override = self.path("gxde-lock", "lock-wallpaper-override")
+        syncer = FakeLockSyncer(override_path=override)
+        daemon, _policy, _switcher = self.make_daemon(
+            "dir:" + self.pics, "sequential", policy="60",
+            lock_follow=False, lock_syncer=syncer,
+            lock_override_path=override)
+        daemon.start()
+        daemon.request_switch("manual")
+        self.assertEqual(syncer.calls, [])
+        self.assertFalse(os.path.exists(override))
 
     # -- scheme A: manual wallpaper auto-add ---------------------------------
 
