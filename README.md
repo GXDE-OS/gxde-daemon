@@ -256,25 +256,30 @@ misc/plugins/audio-control.json     usr/share/gxde-daemon/plugins/
     标记不写入 `custom-wallpapers`、不参与 retention。
   - 注意：手动设置与当前壁纸**完全相同**时 GSettings/文件可能不产生变化事件，因此不会
     触发手动处理；切换/自应用抑制窗口内的手动设置也可能被忽略。
-- **锁屏跟随轮播（`lockFollow`，默认关）**：开启后，轮播（以及手动设置桌面静态图、
-  插件启动/开关打开时的当前静态图、全部失效回退中的静态图）会把锁屏壁纸同步为当前
-  静态图，优先调用 gxde-lock 2.x 的 `top.gxde.Lock.SetLockWallpaperOverride`（保存
-  `~/.local/share/gxde-lock/lock-wallpaper-override` 并转发 gxdm 登录界面），
-  不可用/调用失败时回退 `top.gxde.DisplayManager`。
-  - **视频壁纸不跟随**：切到视频时锁屏保持上一张静态图；从视频切回静态图时再同步。
+- **锁屏跟随轮播（`lockFollow`，默认关）**：开启后，轮播（以及手动设置桌面图片/视频、
+  插件启动/开关打开时的当前壁纸、全部失效回退中的静态图）会把锁屏媒体同步为当前
+  图片或视频，优先调用 gxde-lock 2.x 的 `top.gxde.Lock.SetLockWallpaperOverride`
+  （图片保存到 `~/.local/share/gxde-lock/lock-wallpaper-override`；图片/视频都会在
+  `~/.local/share/gxde-lock/lock-wallpaper-media.json` 记录媒体路径与类型；只有图片
+  会转发到 gxdm 登录界面）。图片不可用/调用失败时可回退
+  `top.gxde.DisplayManager`；视频绝不回退 gxdm。
+  - **视频跟随不复制大文件**：gxde-lock 直接从原视频路径播放并只写媒体记录，插件不会
+    对视频做整文件哈希，只记录轻量 stat 指纹；手动锁屏检测比对记录的媒体路径/类型。
   - **手动设置锁屏壁纸会关闭跟随**：插件监听
-    `~/.local/share/gxde-lock/lock-wallpaper-override` 变化，并在每次切换前/同步前
-    比对上次同步记录的 MD5；发现内容不一致或文件被删除即把 `slideshow.json` 的
-    `lockFollow` 写回 `false`、清除跟随记录并保留手动锁屏。chooser 手动设置锁屏时也会
-    立即把 `lockFollow` 置为 `false`。旧 gxdm-only 回退路径的覆盖文件用户不可读，
-    该环境无法检测手动锁屏变更。
-  - 关闭跟随：停止同步并删除跟随记录，锁屏保持当前图不动；重新开启会立即用当前静态
-    桌面图覆盖锁屏。
+    `~/.local/share/gxde-lock/lock-wallpaper-override` 与
+    `lock-wallpaper-media.json` 变化，并在每次切换前/同步前比对上次同步记录：图片
+    保持对覆盖图内容的 MD5 比对，视频比对媒体路径/类型；发现记录不一致、视频记录被
+    清除或覆盖图被删除即把 `slideshow.json` 的 `lockFollow` 写回 `false`、清除跟随
+    记录并保留手动锁屏媒体。chooser 手动设置锁屏时也会立即把 `lockFollow` 置为
+    `false`。旧 gxdm-only 回退路径的覆盖文件用户不可读，该环境无法检测手动锁屏变更。
+  - 关闭跟随：停止同步并删除跟随记录，锁屏保持当前媒体不动；重新开启会立即用当前
+    桌面图片或视频覆盖锁屏。
   - 跟随记录保存在 `$XDG_CONFIG_HOME/GXDE/gxde-wallpaper-chooser/lock-follow-state.json`
-    （`image/synced_hash/via/updated`，插件内部用），不写入 `slideshow-state.json`；
-    切换 `lockFollow` 不会重置 `last_file`/`showed` 或重排定时器。
-  - gxde-lock 在保存用户锁屏覆盖时会转发给 gxdm，因此**登录界面壁纸也会随跟随变化**。
-    锁屏无法播放视频，视频只影响桌面。
+    （`kind/image/media/synced_hash/via/updated`，兼容旧的 `image/synced_hash` 字段；
+    插件内部用），不写入 `slideshow-state.json`；切换 `lockFollow` 不会重置
+    `last_file`/`showed` 或重排定时器。
+  - 图片锁屏跟随由 gxde-lock 转发给 gxdm，登录界面静态壁纸会跟随图片；视频只在已
+    登录会话的锁屏显示，gxdm 继续使用静态回退图，不播放视频、不在登录前轮换。
 - 100MiB 规则：插件自身不拷贝任何壁纸/视频文件；静态切换优先 `SetWallpaperTransient`，
   回退 `Appearance.Set` 的 Prepare 仅保留少量上限；`fallback-black.png` 只写入缓存目录
   并走 transient，不进 `custom-wallpapers`。`>=100MiB` 文件不复制到

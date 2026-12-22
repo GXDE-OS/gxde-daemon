@@ -86,7 +86,9 @@ Test/debug environment overrides (defaults follow the contract above):
   GXDE_WALLPAPER_SLIDESHOW_LOCK_OVERRIDE_FILE
                                             explicit gxde-lock override file
                                             (default ~/.local/share/gxde-lock/
-                                            lock-wallpaper-override)
+                                            lock-wallpaper-override);
+                                            lock-wallpaper-media.json is read
+                                            from the same directory
   GXDE_WALLPAPER_SLIDESHOW_VIDEO_EVENT_TTL_MS
                                             video self-apply self-event TTL (ms,
                                             default 5000)
@@ -153,21 +155,25 @@ keeps running and overrides/continues on the next trigger.  A manual set to
 the exact same wallpaper value may not emit a change event; manual changes
 during the switch/self-apply suppression window may be ignored.
 
-Lock screen follow (``lockFollow``, default off): when enabled, every static
-image switch (plus manual desktop image changes, startup/enable sync and
-static fallback images) also calls gxde-lock's
+Lock screen follow (``lockFollow``, default off): when enabled, every image or
+video switch (plus manual desktop image/video changes, startup/enable sync
+and fallback images) also calls gxde-lock's
 ``top.gxde.Lock.SetLockWallpaperOverride`` (falling back to gxdm's
 ``top.gxde.DisplayManager`` only when top.gxde.Lock is unavailable/call
-fails).  Video wallpapers do not change the lock screen; the previous static
-image stays.  A manual lock wallpaper change/clear is detected by watching and
-hashing ``~/.local/share/gxde-lock/lock-wallpaper-override`` against the
-``lock-follow-state.json`` record; it disables lockFollow (writes false to
-slideshow.json) and preserves the manual lock image.  The plugin's own sync
-is ignored via a pending hash.  Disabling lockFollow keeps the current lock
-image and removes the follow record; re-enabling immediately syncs the
-current static desktop image.  Toggling lockFollow never resets playlist
-state or the interval timer.  gxde-lock forwards the override to gxdm, so the
-login-screen wallpaper follows as well.
+fails).  Video lock media is played from its source path without copying the
+file.  A manual lock wallpaper change/clear is detected by watching the
+override image and gxde-lock's ``lock-wallpaper-media.json`` record in
+``~/.local/share/gxde-lock/`` against the ``lock-follow-state.json`` record;
+it disables lockFollow (writes false to slideshow.json) and preserves the
+manual lock media.  Images keep the legacy content-MD5 comparison against the
+override copy, while videos are compared by recorded media path/kind so large
+videos are never hashed on the main thread; the plugin's own sync is ignored
+via a pending hash/media window.  Disabling lockFollow keeps the current lock
+media and removes the follow record; re-enabling immediately syncs the
+current desktop image or video.  Toggling lockFollow never resets playlist
+state or the interval timer.  For images gxde-lock forwards the override to
+gxdm, so the static login wallpaper follows; videos stay on the logged-in
+session lock screen and the login screen keeps a static fallback.
 """
 
 from __future__ import annotations
@@ -251,6 +257,10 @@ MANUAL_SOURCE_FILENAME = "lastWallpaperSource.json"
 DEFAULT_MANUAL_SOURCE_RELATIVE = ("GXDE", "dde-file-manager",
                                   MANUAL_SOURCE_FILENAME)
 LOCK_FOLLOW_STATE_FILENAME = "lock-follow-state.json"
+# gxde-lock 2.x records the session's lock media (image or video) here.  For
+# images the record points at the override copy; for videos it points at the
+# source video, which is not copied.
+LOCK_MEDIA_METADATA_FILENAME = "lock-wallpaper-media.json"
 # gxde-lock 2.x stores the current user's lock wallpaper override here (home
 # directory, not XDG_DATA_HOME; see gxde-lock LockAppearance.cpp).
 DEFAULT_LOCK_OVERRIDE_RELATIVE = (".local", "share", "gxde-lock",
@@ -554,6 +564,14 @@ def default_lock_override_path() -> str:
 
 def lock_follow_state_path(config_dir: str) -> str:
     return config_file(config_dir, LOCK_FOLLOW_STATE_FILENAME)
+
+
+def lock_media_metadata_path(lock_override_path: Optional[str] = None) -> str:
+    """Path of gxde-lock's session lock-media record."""
+    override = lock_override_path or default_lock_override_path()
+    directory = os.path.dirname(os.path.abspath(
+        os.path.expanduser(override))) or "."
+    return os.path.join(directory, LOCK_MEDIA_METADATA_FILENAME)
 
 
 def file_uri_to_path(value: Any) -> Optional[str]:
@@ -1790,10 +1808,15 @@ def load_lock_follow_state(config_dir: str) -> Optional[Dict[str, Any]]:
 
 def save_lock_follow_state(config_dir: str, image_path: str,
                            synced_hash: str,
-                           via: str = "top.gxde.Lock") -> bool:
+                           via: str = "top.gxde.Lock",
+                           kind: str = MEDIA_KIND_IMAGE) -> bool:
+    if kind not in (MEDIA_KIND_IMAGE, MEDIA_KIND_VIDEO):
+        kind = MEDIA_KIND_IMAGE
     payload = {
         "version": 1,
+        "kind": kind,
         "image": image_path,
+        "media": image_path,
         "synced_hash": synced_hash,
         "via": via,
         "updated": int(time.time()),
@@ -1821,6 +1844,72 @@ def lock_override_hash(path: Optional[str] = None) -> Optional[str]:
     if not os.path.isfile(target):
         return None
     return file_md5(target)
+
+
+def read_lock_media_record(lock_override_path: Optional[str] = None
+                            ) -> Optional[Dict[str, str]]:
+    """Return gxde-lock's recorded session lock media, if usable.
+
+    gxde-lock writes ``lock-wallpaper-media.json`` next to the override image
+    for both image and video lock media.  The record is ignored when it is
+    malformed or its media path is no longer readable, mirroring gxde-lock's
+    own fallback to the legacy override image.
+    """
+    path = lock_media_metadata_path(lock_override_path)
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        LOG.debug("Cannot read lock media record %s: %s", path, exc)
+        return None
+    if not isinstance(raw, dict):
+        return None
+    version = raw.get("version")
+    if isinstance(version, bool) or not isinstance(version, int) \
+            or version != 1:
+        return None
+    media = raw.get("path")
+    kind = raw.get("kind")
+    if not isinstance(media, str) or not media.strip():
+        return None
+    if kind not in (MEDIA_KIND_IMAGE, MEDIA_KIND_VIDEO):
+        return None
+    media_path = os.path.abspath(os.path.expanduser(media.strip()))
+    if not os.path.isfile(media_path) or not os.access(media_path, os.R_OK):
+        return None
+    return {"path": os.path.realpath(media_path), "kind": kind}
+
+
+def lock_media_fingerprint(path: str, kind: str) -> Optional[str]:
+    """Return a lock-follow fingerprint that is cheap for large videos.
+
+    Images keep the historical content MD5 because gxde-lock copies them to
+    ``lock-wallpaper-override`` and manual lock changes are detected by
+    comparing that copy's content hash.  Videos are not copied by gxde-lock
+    and can be arbitrarily large, so only cheap stat metadata is recorded;
+    manual lock changes are detected from the recorded media path/kind.
+    """
+    if kind == MEDIA_KIND_VIDEO:
+        try:
+            info = os.stat(path)
+        except OSError as exc:
+            LOG.debug("Failed to stat video for lock follow %s: %s",
+                      path, exc)
+            return None
+        return "stat:%d:%d:%d:%d" % (
+            info.st_size, info.st_mtime_ns, info.st_ino, info.st_dev)
+    return file_md5(path)
+
+
+def same_lock_media_path(left: Optional[str],
+                         right: Optional[str]) -> bool:
+    if not left or not right:
+        return False
+    left_path = os.path.realpath(os.path.abspath(os.path.expanduser(left)))
+    right_path = os.path.realpath(os.path.abspath(os.path.expanduser(right)))
+    return left_path == right_path
 
 
 def media_kind_of_file(path: Optional[str],
@@ -2948,11 +3037,13 @@ class WallpaperSwitcher:
 class LockWallpaperSyncer:
     """Set the lock screen wallpaper through gxde-lock / gxdm.
 
-    Tries ``top.gxde.Lock`` first (gxde-lock 2.x stores the user's override
-    and forwards it to gxdm); only falls back to gxdm's
+    Tries ``top.gxde.Lock`` first (gxde-lock 2.x stores the user's override;
+    images are forwarded to gxdm, while videos stay in the session).  The
+    same call accepts images and videos; gxde-lock records the lock media and
+    video files are not copied.  Images may fall back to gxdm's
     ``top.gxde.DisplayManager`` when ``top.gxde.Lock`` is unavailable or its
-    D-Bus call fails.  A service explicitly refusing the image (``false``)
-    does not fall back: setting only the greeter copy would be misleading.
+    D-Bus call fails.  Videos never go to gxdm.  A service explicitly
+    refusing the media (``false``) does not fall back.
     """
 
     def __init__(self, caller: Any = None,
@@ -2960,13 +3051,20 @@ class LockWallpaperSyncer:
         self._caller = caller if caller is not None else GioDBusCaller()
         self.timeout_ms = timeout_ms
 
-    def sync(self, image_path: str,
-             on_done: Callable[[bool, str], None]) -> None:
-        endpoints = (
+    def sync(self, media_path: str,
+             on_done: Callable[[bool, str], None],
+             kind: Optional[str] = None) -> None:
+        if kind not in (MEDIA_KIND_IMAGE, MEDIA_KIND_VIDEO):
+            kind = media_kind_of_file(media_path)
+        endpoints = [
             (LOCK_SERVICE, LOCK_PATH, LOCK_IFACE, "top.gxde.Lock"),
-            (GREETER_LOCK_SERVICE, GREETER_LOCK_PATH, GREETER_LOCK_IFACE,
-             "top.gxde.DisplayManager"),
-        )
+        ]
+        # gxdm only accepts static images. A video must never be forwarded to
+        # the greeter as an override image; keep it in the logged-in session.
+        if kind != MEDIA_KIND_VIDEO:
+            endpoints.append(
+                (GREETER_LOCK_SERVICE, GREETER_LOCK_PATH, GREETER_LOCK_IFACE,
+                 "top.gxde.DisplayManager"))
 
         def attempt(index: int) -> None:
             if index >= len(endpoints):
@@ -2994,7 +3092,7 @@ class LockWallpaperSyncer:
 
             self._caller.call(
                 service, path, iface, "SetLockWallpaperOverride", "(s)",
-                (image_path,), self.timeout_ms, on_reply)
+                (media_path,), self.timeout_ms, on_reply)
 
         attempt(0)
 
@@ -3207,6 +3305,8 @@ class SlideshowDaemon:
         self._lock_monitor_handler = 0
         self._lock_monitor_debounce_source = 0
         self._pending_lock_hash: Optional[str] = None
+        self._pending_lock_kind: Optional[str] = None
+        self._pending_lock_media: Optional[str] = None
         self._pending_lock_until = 0.0
         self._lock_sync_token = 0
 
@@ -3320,6 +3420,9 @@ class SlideshowDaemon:
                 LOG.debug("Error while cancelling lock wallpaper sync: %s",
                           exc)
         self._pending_lock_hash = None
+        self._pending_lock_kind = None
+        self._pending_lock_media = None
+        self._pending_lock_until = 0.0
         LOG.info("wallpaper-slideshow stopped")
 
     # -- manual wallpaper change detection ---------------------------------
@@ -3561,13 +3664,7 @@ class SlideshowDaemon:
             LOG.info("Could not determine current wallpaper; playlist state "
                      "unchanged")
         if self.engine.settings.lock_follow and current:
-            current_kind = media_kind_of_file(
-                current, self.engine.content_type_fn)
-            if current_kind == MEDIA_KIND_IMAGE:
-                self._sync_lock_follow(current, "manual")
-            elif current_kind == MEDIA_KIND_VIDEO:
-                LOG.info("Lock-screen follow: manual video wallpaper; keeping "
-                         "the previous lock-screen image")
+            self._sync_lock_follow(current, "manual")
         self._reset_timer_after_manual()
 
     # -- scheme A: auto-add manually selected wallpapers to the playlist -----
@@ -3681,7 +3778,11 @@ class SlideshowDaemon:
 
     def _on_lock_file_changed(self, _monitor, file, other_file,
                               _event_type) -> None:
-        target_name = os.path.basename(self.lock_override_path)
+        target_names = {
+            os.path.basename(self.lock_override_path),
+            os.path.basename(
+                lock_media_metadata_path(self.lock_override_path)),
+        }
         names: List[str] = []
         for candidate in (file, other_file):
             if candidate is not None:
@@ -3691,7 +3792,7 @@ class SlideshowDaemon:
                     basename = None
                 if basename:
                     names.append(basename)
-        if target_name not in names:
+        if not any(name in target_names for name in names):
             return
         self._clear_lock_monitor_debounce()
         _Gio, GLib = _ensure_gi()
@@ -3721,8 +3822,11 @@ class SlideshowDaemon:
     def _check_lock_follow_manual_change(self) -> bool:
         """Disable follow if the user manually changed the lock wallpaper.
 
-        Returns True when follow was disabled because the gxde-lock override
-        file no longer matches the image we last synced.
+        Returns True when follow was disabled because gxde-lock's override
+        image or recorded media no longer matches the media we last synced.
+        Images retain the historical content-MD5 check against the override
+        copy; videos compare the recorded media path/kind without hashing the
+        (possibly very large) file.
         """
         if not self.engine.settings.lock_follow:
             return False
@@ -3736,10 +3840,63 @@ class SlideshowDaemon:
         synced_hash = state.get("synced_hash")
         if not isinstance(synced_hash, str) or not synced_hash:
             return False
+        kind = state.get("kind")
+        if kind not in (MEDIA_KIND_IMAGE, MEDIA_KIND_VIDEO):
+            kind = MEDIA_KIND_IMAGE
+        media_path = state.get("media")
+        if not isinstance(media_path, str) or not media_path:
+            media_path = state.get("image")
+        if not isinstance(media_path, str):
+            media_path = None
         now = time.monotonic()
-        override_hash = lock_override_hash(self.lock_override_path)
+        pending_active = (
+            now < self._pending_lock_until
+            and (self._pending_lock_hash is not None
+                 or self._pending_lock_kind is not None
+                 or self._pending_lock_media is not None))
+        record = read_lock_media_record(self.lock_override_path)
+        record_kind = record["kind"] if record is not None else None
+        record_path = record["path"] if record is not None else None
+
+        if kind == MEDIA_KIND_VIDEO:
+            if pending_active and self._pending_lock_kind == MEDIA_KIND_VIDEO:
+                if record is None:
+                    # Our own media record may not be visible yet; keep the
+                    # previous state instead of treating it as a manual change.
+                    return False
+                if (record_kind == MEDIA_KIND_VIDEO
+                        and (same_lock_media_path(
+                            record_path, self._pending_lock_media)
+                            or same_lock_media_path(record_path,
+                                                    media_path))):
+                    return False
+            if record is not None:
+                if (record_kind == MEDIA_KIND_VIDEO
+                        and same_lock_media_path(record_path, media_path)):
+                    return False
+                self._disable_lock_follow(
+                    "lock wallpaper was changed manually")
+                return True
+            if pending_active:
+                return False
+            if os.path.isfile(self.lock_override_path):
+                # Older/compatible syncers may have copied the video into the
+                # override image instead of writing the media record.
+                return False
+            self._disable_lock_follow(
+                "lock wallpaper override was removed")
+            return True
+
+        current_lock_image = self.lock_override_path
+        if record is not None:
+            if record_kind == MEDIA_KIND_VIDEO:
+                self._disable_lock_follow(
+                    "lock wallpaper was changed manually")
+                return True
+            current_lock_image = record_path
+        override_hash = lock_override_hash(current_lock_image)
         if (self._pending_lock_hash is not None
-                and now < self._pending_lock_until
+                and pending_active
                 and override_hash == self._pending_lock_hash):
             # Our own lock sync is in flight / its file event arrived first.
             return False
@@ -3781,6 +3938,9 @@ class SlideshowDaemon:
             order=self.engine.settings.order,
             lock_follow=False)
         self._pending_lock_hash = None
+        self._pending_lock_kind = None
+        self._pending_lock_media = None
+        self._pending_lock_until = 0.0
         self._lock_sync_token += 1
         remove_lock_follow_state(self.engine.config_dir)
         self._write_lock_follow_config(False)
@@ -3794,62 +3954,70 @@ class SlideshowDaemon:
                       "wallpaper", reason)
             return
         kind = media_kind_of_file(current, self.engine.content_type_fn)
-        if kind != MEDIA_KIND_IMAGE:
+        if kind not in (MEDIA_KIND_IMAGE, MEDIA_KIND_VIDEO):
             LOG.info("Lock-screen follow (%s): current wallpaper is %s; "
-                     "keeping the previous lock-screen image", reason,
+                     "keeping the previous lock-screen wallpaper", reason,
                      kind or "unavailable")
             return
         self._sync_lock_follow(current, reason)
 
-    def _sync_lock_follow(self, image_path: str, reason: str) -> None:
+    def _sync_lock_follow(self, media_path: str, reason: str) -> None:
         if not self.engine.settings.lock_follow:
             return
-        if not image_path:
+        if not media_path:
             return
-        kind = media_kind_of_file(image_path, self.engine.content_type_fn)
-        if kind != MEDIA_KIND_IMAGE:
+        kind = media_kind_of_file(media_path, self.engine.content_type_fn)
+        if kind not in (MEDIA_KIND_IMAGE, MEDIA_KIND_VIDEO):
             LOG.debug("Lock-screen follow (%s): %s is %s; skipping",
-                      reason, image_path, kind or "not an image")
+                      reason, media_path,
+                      kind or "not a supported image/video")
             return
         if self._check_lock_follow_manual_change():
             LOG.info("Lock-screen follow disabled before syncing %s; "
-                     "keeping manual lock-screen wallpaper", image_path)
+                     "keeping manual lock-screen wallpaper", media_path)
             return
-        image_hash = file_md5(image_path)
-        if not image_hash:
-            LOG.warning("Lock-screen follow (%s): cannot hash %s; skipping",
-                        reason, image_path)
+        fingerprint = lock_media_fingerprint(media_path, kind)
+        if not fingerprint:
+            LOG.warning("Lock-screen follow (%s): cannot fingerprint %s; "
+                        "skipping", reason, media_path)
             return
         if self.lock_syncer is None:
             LOG.info("DRY_RUN: would sync lock-screen wallpaper (%s): %s",
-                     reason, image_path)
+                     reason, media_path)
             return
 
         self._lock_sync_token += 1
         token = self._lock_sync_token
-        self._pending_lock_hash = image_hash
+        self._pending_lock_hash = (
+            fingerprint if kind == MEDIA_KIND_IMAGE else None)
+        self._pending_lock_kind = kind
+        self._pending_lock_media = media_path
         self._pending_lock_until = time.monotonic() + 10.0
-        LOG.info("Lock-screen follow (%s): syncing %s", reason, image_path)
+        LOG.info("Lock-screen follow (%s): syncing %s %s", reason, kind,
+                 media_path)
 
         def on_done(ok: bool, detail: str) -> None:
             if token != self._lock_sync_token:
                 return
             self._pending_lock_hash = None
+            self._pending_lock_kind = None
+            self._pending_lock_media = None
+            self._pending_lock_until = 0.0
             if not ok:
                 LOG.warning("Lock-screen wallpaper sync failed for %s: %s",
-                            image_path, detail)
+                            media_path, detail)
                 return
             if not self.engine.settings.lock_follow:
                 LOG.info("Lock-screen follow was disabled while syncing %s; "
-                         "ignoring sync result", image_path)
+                         "ignoring sync result", media_path)
                 return
-            save_lock_follow_state(self.engine.config_dir, image_path,
-                                   image_hash, via=detail)
+            save_lock_follow_state(self.engine.config_dir, media_path,
+                                   fingerprint, via=detail, kind=kind)
             self._ensure_lock_monitor()
             LOG.info("Lock-screen wallpaper now follows slideshow (%s): %s "
-                     "via %s", reason, image_path, detail)
+                     "via %s", reason, media_path, detail)
 
-        self.lock_syncer.sync(image_path, on_done)
+        self.lock_syncer.sync(media_path, on_done, kind=kind)
 
     # -- config monitor ----------------------------------------------------
 
@@ -3934,11 +4102,14 @@ class SlideshowDaemon:
                          "plugin startup; new source/order applies next login")
         if result.lock_follow_changed:
             self._pending_lock_hash = None
+            self._pending_lock_kind = None
+            self._pending_lock_media = None
+            self._pending_lock_until = 0.0
             self._lock_sync_token += 1
             remove_lock_follow_state(self.engine.config_dir)
             if result.settings.lock_follow:
                 LOG.info("Lock-screen follows slideshow enabled; syncing "
-                         "current static wallpaper now")
+                         "current wallpaper now")
                 self._sync_lock_follow_for_current("lock-follow-enabled")
             else:
                 LOG.info("Lock-screen follows slideshow disabled; keeping the "
@@ -4207,12 +4378,7 @@ class SlideshowDaemon:
                      "" if committed else
                      "; state not updated because configuration changed")
             if self.engine.settings.lock_follow:
-                if media.kind == MEDIA_KIND_IMAGE:
-                    self._sync_lock_follow(media.path, "switch")
-                else:
-                    LOG.info("Lock-screen follow: switched to video %s; "
-                             "keeping the previous lock-screen image",
-                             media.path)
+                self._sync_lock_follow(media.path, "switch")
             return
 
         selection_round.mark_failed(media, detail)
@@ -4355,8 +4521,7 @@ class SlideshowDaemon:
                 logging.INFO, "fallback-success",
                 "Applied fallback wallpaper: type=%s file=%s (%s)",
                 media.kind, media.path, detail)
-            if (self.engine.settings.lock_follow
-                    and media.kind == MEDIA_KIND_IMAGE):
+            if self.engine.settings.lock_follow:
                 self._sync_lock_follow(media.path, "fallback")
             self._finish_cycle(generation)
             return
