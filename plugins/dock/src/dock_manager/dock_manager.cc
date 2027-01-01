@@ -216,6 +216,25 @@ std::string SerializeTopLevel(
   return out;
 }
 
+// Merge a flat JSON object patch into an existing flat JSON object, keeping
+// keys from base that are not present in patch.
+std::string MergeJsonObjects(const std::string& base,
+                             const std::string& patch) {
+  auto merged = SplitTopLevel(base);
+  for (auto& [k, v] : SplitTopLevel(patch)) {
+    bool replaced = false;
+    for (auto& existing : merged) {
+      if (existing.first == k) {
+        existing.second = v;
+        replaced = true;
+        break;
+      }
+    }
+    if (!replaced) merged.emplace_back(k, v);
+  }
+  return SerializeTopLevel(merged);
+}
+
 }  // namespace
 
 DockManager::~DockManager() {
@@ -872,7 +891,10 @@ void DockManager::OnMethodCall(GDBusConnection* /*connection*/,
       bool replaced = false;
       for (auto& existing : merged) {
         if (existing.first == k) {
-          existing.second = v;
+          // Dock frontend sends only one changed key per plugin, e.g.
+          // {"shutdown":{"enable":true}}; merge inside the plugin object
+          // so other keys such as pos_shutdown_0 are not dropped.
+          existing.second = MergeJsonObjects(existing.second, v);
           replaced = true;
           break;
         }
